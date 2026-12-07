@@ -6,7 +6,7 @@ import pytest
 
 from backend.exchange.exchange import Exchange
 from backend.exchange.models import Changes, PriceTick, Side, Status
-from backend.exchange.rules import sell_fill
+from backend.exchange.rules import buy_fill, sell_fill
 from engine.nsecore import Bar
 from tests.exchange.conftest import ist
 
@@ -124,7 +124,7 @@ def test_bars_outside_gap_ignored(setup, req):
     assert ex.state.last_ticks["TCS"] == PriceTick("TCS", 3900.0, T0)
 
 
-def test_note_added_once_per_order(setup, req):
+def test_note_added_once_per_call(setup, req):
     ex, w = setup()
     ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3890.0), T0)
     ex.place(req("c2", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3880.0), T0)
@@ -202,9 +202,15 @@ def test_bad_bars_skipped(setup, req):
     ex, w = setup()
     o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3890.0), T0).orders[0]
     bad = [bar("10:05", float("nan"), 3890, 3880, 3885), bar("10:06", 0, 3890, 0, 3885),
-           bar("10:07", 3890, float("inf"), 3880, 3885), bar("10:08", -5, 3890, 3880, 3885)]
+           bar("10:07", 3890, float("inf"), 3880, 3885), bar("10:08", -5, 3890, 3880, 3885),
+           bar("10:10", 1e12, 1e12, 1e12, 1e12),  # above MAX_PRICE
+           bar("10:11", 3890, 3885, 3880, 3885),  # open above high: inconsistent
+           bar("10:12", "3890", 3890, 3880, 3885), bar("10:13", None, 3890, 3880, 3885),
+           bar("10:14", 0.01, 0.01, 0.01, 0.01)]  # below one tick
+    before = copy.deepcopy(ex.state)
     ch = ex.catch_up("TCS", bad, GAP_START, GAP_END)
-    assert ch == Changes() and ex.state.orders[o.id].status == Status.OPEN
+    assert ch == Changes(notes=["Skipped 9 candles"])
+    assert ex.state == before
     ch = ex.catch_up("TCS", [bar("10:09", 3895.03, 3896, 3889.98, 3890.02)],
                      GAP_START, GAP_END)
     assert ch.fills[0].price == 3890.0  # l snapped to 3890.0 touches the limit
@@ -341,3 +347,143 @@ def test_unhashable_ids_never_raise_type_error(setup, req):
     with pytest.raises(ValueError, match="Unknown wallet"):
         ex.place(req("x", "TCS", "BUY", "MIS", "MARKET", 1, wallet=["w1"]), nxt)
     assert ex.state == before  # the earlier day was not closed by a refused call
+
+
+# ---- fix round 1 ---------------------------------------------------------------------------
+
+LAST_PRICE = "Square-off used the last known price"
+
+
+def test_missed_day_without_1510_bar_sold_at_its_last_close_not_next_day(setup):
+    ex, w = setup(mis_qty=10)  # repro t7b
+    bars = [bar("14:00", 3900, 3905, 3895, 3900), bar("15:05", 3800, 3805, 3795, 3800),
+            bar("09:15", 4200, 4210, 4190, 4200, day=NEXT),
+            bar("15:10", 4500, 4505, 4495, 4500, day=NEXT)]
+    ch = ex.catch_up("TCS", bars, ist(f"{DAY} 13:59"), ist(f"{NEXT} 15:30"))
+    [f] = ch.fills
+    assert f.price == sell_fill(3800, 0.05, 0.05) == 3798.10
+    assert f.at == ist(f"{DAY} 15:30") and f.source == "catch_up"
+    sq = ex.state.orders[f.order_id]
+    assert sq.square_off and sq.client_order_id == f"squareoff-{DAY}-TCS-{w}"
+    assert [o.client_order_id for o in ex.state.orders.values() if o.square_off] == [
+        sq.client_order_id]
+    assert LAST_PRICE in ch.notes and NOTE in ch.notes
+    assert (w, "TCS") not in ex.state.positions
+    assert ex.state.last_ticks["TCS"].ltp == 4500.0
+
+
+@pytest.mark.parametrize("with_day_bar", [True, False])
+def test_missed_day_close_uses_day_price_before_next_day(setup, with_day_bar):
+    ex, w = setup(mis_qty=10)  # repro t7d
+    bars = [bar("09:15", 4200, 4210, 4190, 4200, day=NEXT)]
+    if with_day_bar:
+        bars.insert(0, bar("15:05", 3800, 3805, 3795, 3800))
+    ch = ex.catch_up("TCS", bars, ist(f"{DAY} 15:00"), ist(f"{NEXT} 09:20"))
+    [f] = ch.fills
+    ref = 3800 if with_day_bar else 3900  # D's last candle close, else D's last tick
+    assert f.price == sell_fill(ref, 0.05, 0.05)
+    assert (w, "TCS") not in ex.state.positions
+    ch = ex.on_time(ist(f"{NEXT} 09:20"))
+    assert ch.fills == [] and ex.state.positions == {}
+
+
+def test_gap_ending_after_close_squares_off_that_day(setup, req):
+    ex, w = setup(mis_qty=10)
+    user = ex.place(req("s1", "TCS", "SELL", "MIS", "LIMIT", 10, limit=4500.0),
+                    secs(T0, 30)).orders[0]
+    ch = ex.catch_up("TCS", [bar("14:00", 3880, 3885, 3875, 3880)], GAP_START,
+                     ist(f"{DAY} 15:31"))
+    assert [f.price for f in ch.fills] == [sell_fill(3880, 0.05, 0.05)]
+    assert ex.state.orders[user.id].reject_reason == "MIS square-off"
+    assert ex.state.squared_off_days == set()
+
+
+@pytest.mark.parametrize("order", [("TCS", "INFY"), ("INFY", "TCS")])
+def test_catch_up_many_replays_symbols_in_time_order(config, clock, ids, req, order):
+    ex = Exchange(config, clock, ids)  # repro t7c
+    w = ex.open_wallet("u1", 10100, ist(f"{DAY} 09:00")).wallets[0].id
+    ex.state.last_ticks["TCS"] = PriceTick("TCS", 3900.0, T0)
+    ex.state.last_ticks["INFY"] = PriceTick("INFY", 1500.0, T0)
+    ex.place(req("i0", "INFY", "BUY", "CNC", "MARKET", 4), T0)
+    ex.on_tick(PriceTick("INFY", 1500.0, secs(T0, 2)))
+    stop = ex.place(req("t", "TCS", "BUY", "CNC", "SL-M", 1, trigger=3950.0),
+                    secs(T0, 30)).orders[0]
+    sale = ex.place(req("s", "INFY", "SELL", "CNC", "LIMIT", 4, limit=1600.0),
+                    secs(T0, 40)).orders[0]
+    assert stop.status == sale.status == Status.OPEN
+    bars = {"TCS": [bar("10:05", 4100, 4110, 4090, 4100)],
+            "INFY": [bar("14:00", 1600, 1610, 1590, 1600)]}
+    ex.catch_up_many({s: bars[s] for s in order}, GAP_START, GAP_END)
+    assert ex.state.orders[stop.id].status == Status.CANCELLED
+    assert ex.state.orders[stop.id].reject_reason == "Not enough free cash at the fill price"
+    assert ex.state.orders[sale.id].status == Status.FILLED
+    assert ex.state.holdings == {}
+
+
+def test_catch_up_many_stops_first_across_symbols(setup, req):
+    ex, w = setup(mis_qty=10)
+    limit = ex.place(req("l1", "INFY", "BUY", "CNC", "LIMIT", 1, limit=1500.0),
+                     secs(T0, 10)).orders[0]
+    stop = ex.place(req("s1", "TCS", "SELL", "MIS", "SL-M", 10, trigger=3850.0),
+                    secs(T0, 30)).orders[0]
+    ch = ex.catch_up_many({"INFY": [bar("10:05", 1500, 1505, 1495, 1500)],
+                           "TCS": [bar("10:05", 3840, 3845, 3835, 3842)]},
+                          GAP_START, GAP_END)
+    assert [f.order_id for f in ch.fills] == [stop.id, limit.id]
+
+
+def test_catch_up_many_validates_everything_first(setup, req):
+    ex, w = setup(mis_qty=10)
+    before = copy.deepcopy(ex.state)
+    good = [bar("15:10", 3880, 3890, 3870, 3885)]
+    naive = [Bar(dt.datetime(2026, 12, 8, 15, 11), 3880, 3890, 3870, 3885, 1)]
+    for bad in ({"TCS": good, "NOPE": good}, {"TCS": good, "INFY": naive}, [("TCS", good)]):
+        with pytest.raises(ValueError):
+            ex.catch_up_many(bad, GAP_START, GAP_END)
+        assert ex.state == before
+    with pytest.raises(ValueError):
+        ex.catch_up(["TCS"], good, GAP_START, GAP_END)
+
+
+def test_duplicate_minute_keeps_first_bar(setup, req):
+    ex, w = setup(mis_qty=10)
+    o = ex.place(req("s1", "TCS", "SELL", "MIS", "SL", 10, limit=3848.0, trigger=3850.0),
+                 secs(T0, 30)).orders[0]
+    bars = [bar("10:05", 3860, 3860, 3845, 3846), bar("10:05", 3849, 3849, 3840, 3845)]
+    ch = ex.catch_up("TCS", bars, GAP_START, GAP_END)
+    assert ch.fills == [] and ex.state.orders[o.id].triggered
+    assert ch.notes == ["Skipped 1 candles"]
+    assert ex.state.last_ticks["TCS"].ltp == 3846.0
+
+
+def test_out_of_session_bars_counted(setup):
+    ex, w = setup()
+    ch = ex.catch_up("TCS", [bar("15:30", 3900, 3901, 3899, 3900),
+                             bar("09:10", 3900, 3901, 3899, 3900, day=NEXT)],
+                     GAP_START, ist(f"{NEXT} 10:00"))
+    assert ch.notes == ["Skipped 2 candles"]
+
+
+def test_slm_buy_gap_up_fills_at_open(setup, req):
+    ex, w = setup()
+    o = ex.place(req("b1", "TCS", "BUY", "CNC", "SL-M", 2, trigger=3950.0),
+                 secs(T0, 30)).orders[0]
+    ch = ex.catch_up("TCS", [bar("10:05", 4000, 4010, 3990, 4005)], GAP_START, GAP_END)
+    [f] = ch.fills
+    assert f.order_id == o.id and f.price == buy_fill(4000, 0.05, 0.05)
+
+
+def test_limit_sell_fills_at_limit_when_high_touches(setup, req):
+    ex, w = setup(mis_qty=10)
+    o = ex.place(req("t1", "TCS", "SELL", "MIS", "LIMIT", 10, limit=3950.0),
+                 secs(T0, 30)).orders[0]
+    ch = ex.catch_up("TCS", [bar("10:05", 3940, 3949.95, 3935, 3945)], GAP_START, GAP_END)
+    assert ch.fills == []
+    ch = ex.catch_up("TCS", [bar("10:06", 3940, 3955, 3935, 3945)], GAP_START, GAP_END)
+    [f] = ch.fills
+    assert f.order_id == o.id and f.price == 3950.0 and len(ch.trades) == 1
+
+
+def test_is_stale_with_unhashable_symbol(setup):
+    ex, w = setup()
+    assert ex.is_stale(["TCS"], T0) is True

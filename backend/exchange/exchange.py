@@ -8,7 +8,6 @@ from typing import Callable
 from engine.calendar import SessionClock
 from engine.nsecore import IST
 
-from backend.exchange import catchup
 from backend.exchange.charges import leg_charges
 from backend.exchange.models import (
     Changes, ExchangeConfig, ExchangeState, Fill, Holding, Lot, Order, OrderRequest, OrderType,
@@ -100,7 +99,7 @@ class Exchange:
 
     def is_stale(self, symbol: str, now: datetime) -> bool:
         now = self._require_aware(now)
-        tick = self._state.last_ticks.get(symbol)
+        tick = self._state.last_ticks.get(symbol) if _hashable(symbol) else None
         if tick is None:
             return True
         return (now - tick.at).total_seconds() > self._config.stale_seconds
@@ -512,15 +511,33 @@ class Exchange:
 
     def catch_up(self, symbol: str, bars: list, gap_start: datetime,
                  gap_end: datetime) -> Changes:
-        """Replay 1-minute candles for `symbol` over [gap_start, gap_end) (see catchup.py).
-
-        Raises ValueError, before any state change, for naive times or an unknown symbol.
-        Exempt from the date high-water mark; advances it to the last processed bar's date.
-        """
-        gap_start, gap_end = self._require_aware(gap_start), self._require_aware(gap_end)
+        """catch_up_many for one symbol."""
         if not self._known_symbol(symbol):
             raise ValueError(f"Symbol not in the playground list: {symbol!r}")
-        changes = catchup.run(self, symbol, bars, gap_start, gap_end)
+        return self.catch_up_many({symbol: bars}, gap_start, gap_end)
+
+    def catch_up_many(self, bars_by_symbol: dict, gap_start: datetime,
+                      gap_end: datetime) -> Changes:
+        """Replay 1-minute candles of every symbol, merged by minute, over [gap_start, gap_end)
+        (see catchup.py).
+
+        Raises ValueError, before any state change, for naive gap or bar times or a symbol
+        outside the universe. Exempt from the date high-water mark; advances it to the last
+        processed bar's date.
+        """
+        from backend.exchange import catchup  # catchup imports this module
+        gap_start, gap_end = self._require_aware(gap_start), self._require_aware(gap_end)
+        if not isinstance(bars_by_symbol, dict):
+            raise ValueError("bars_by_symbol must be a dict of symbol -> bars")
+        bars_by_symbol = {symbol: list(bars) for symbol, bars in bars_by_symbol.items()}
+        for symbol, bars in bars_by_symbol.items():
+            if not self._known_symbol(symbol):
+                raise ValueError(f"Symbol not in the playground list: {symbol!r}")
+            for bar in bars:
+                t = getattr(bar, "t", None)
+                if not isinstance(t, datetime) or t.tzinfo is None or t.utcoffset() is None:
+                    raise ValueError("bar times must be timezone-aware datetimes")
+        changes = catchup.run(self, bars_by_symbol, gap_start, gap_end)
         self._earlier_checked_for = None  # state changed: rescan earlier days on the next call
         return changes
 
@@ -602,15 +619,12 @@ class Exchange:
         st.orders[order.id] = order
         return order
 
-    def _square_off(self, now: datetime, d: date, keys: list,
-                    symbol: str | None = None) -> Changes:
-        """Cancel OPEN user MIS orders placed on or before `d` (only `symbol`'s, if given);
-        queue a SELL for each position in `keys`."""
+    def _square_off(self, now: datetime, d: date, keys: list) -> Changes:
+        """Cancel OPEN user MIS orders placed on or before `d`; queue a SELL for each position."""
         st, changes, day = self._state, Changes(), d.isoformat()
         for order in self._open_orders():
             if (order.product == Product.MIS and not order.square_off
-                    and order.placed_at.date() <= d
-                    and (symbol is None or order.symbol == symbol)):
+                    and order.placed_at.date() <= d):
                 changes = changes.merge(self._cancel_at_fill(
                     order, st.wallets[order.wallet_id], now, "MIS square-off"))
         for wallet_id, symbol in keys:
@@ -628,7 +642,7 @@ class Exchange:
         return changes
 
     def _fill_squareoff(self, order: Order, now: datetime, d: date,
-                        same_day_price: bool) -> Changes:
+                        same_day_price: bool, source: str = "live") -> Changes:
         """Fill a system square-off at `now` at sell_fill of the reference price.
 
         The reference is the last tick's ltp (only if it is dated `d` when same_day_price),
@@ -646,7 +660,7 @@ class Exchange:
             return self._cancel_at_fill(order, st.wallets[order.wallet_id], now,
                                         "No shares left to sell")
         price = round(sell_fill(ref, cfg.slippage_pct, cfg.tick), 2)
-        return self._fill_sell(order, PriceTick(order.symbol, ref, now), price)
+        return self._fill_sell(order, PriceTick(order.symbol, ref, now), price, source)
 
     def _close_day(self, now: datetime, d: date, same_day_price: bool,
                    end_day: bool = True) -> Changes:

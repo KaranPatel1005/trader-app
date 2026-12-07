@@ -1,17 +1,27 @@
 """Catch-up after the backend was offline: replay 1-minute candles, worst case for the user.
 
 Spec §6, "When the backend was offline". The money logic (cash and share checks, charges, FIFO
-P&L, cancels, system square-off orders) is the Exchange's own; this module only decides, bar by
-bar, which order fills and at what price.
+P&L, cancels, system square-off orders and their fills) is the Exchange's own; this module only
+decides, minute by minute, which order fills and at what price.
+
+Every symbol's candles are merged by minute and replayed in time order, date by date:
+- Before the first minute of a later date, any MIS lot of an earlier day still held (that day
+  had no 15:10 candle) is squared off at its day's last known price (the day's last candle
+  close, or its last tick), and that day's MIS orders are cancelled. The same happens at the
+  end for every day whose close (15:30) is before gap_end.
+- In a minute at or after 15:10, each symbol with a candle squares off its MIS lots dated that
+  day at sell_fill(open).
+- Then the OPEN orders of the symbols with a candle in that minute, across symbols: stops
+  first (SL, SL-M), then LIMIT, then MARKET, each by placed_at.
 """
 from __future__ import annotations
 
-import math
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from engine.nsecore import IST
 
+from backend.exchange.exchange import _valid_number
 from backend.exchange.models import Changes, Order, OrderType, PriceTick, Product, Side, Status
 from backend.exchange.rules import buy_fill, sell_fill
 
@@ -20,82 +30,91 @@ if TYPE_CHECKING:
 
 SOURCE = "catch_up"
 NOTE = "Filled while the practice exchange was offline, using minute prices."
+LAST_PRICE_NOTE = "Square-off used the last known price"
 
 # Stops first, then limits, then market orders: when one minute touched both a stop and a
 # target, the stop (the worse outcome for the user) fills first.
 _GROUP = {OrderType.SL: 0, OrderType.SLM: 0, OrderType.LIMIT: 1, OrderType.MARKET: 2}
+_MINUTE = timedelta(minutes=1)
 
 
-def _aware(t) -> bool:
-    return isinstance(t, datetime) and t.tzinfo is not None and t.utcoffset() is not None
-
-
-def _snap(value, tick: float) -> float | None:
-    """`value` on the tick, or None if it is not a finite number of at least one tick."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        if not math.isfinite(value) or value <= 0:
-            return None
-        snapped = round(round(value / tick) * tick, 2)
-    except OverflowError:
-        return None
-    return snapped if snapped >= tick else None
-
-
-def _usable_bars(ex: Exchange, bars: list, gap_start: datetime, gap_end: datetime) -> list:
-    """(t, o, h, l, c) for each bar to replay, in time order."""
-    st, clock, tick = ex.state, ex._clock, ex._config.tick
+def _prices(bar, tick: float) -> tuple | None:
+    """(o, h, l, c) snapped to the tick, or None unless every value is valid like a live
+    tick's (a finite number, at least one tick, at most MAX_PRICE) and the candle is
+    consistent (l <= o, c <= h)."""
     out = []
-    for bar in sorted(bars, key=lambda b: b.t):
-        t = bar.t.astimezone(IST)
-        if not gap_start <= t < gap_end:
-            continue
-        if t.date().isoformat() in st.closed_days or not clock.is_open(t):
-            continue
-        ohlc = [_snap(v, tick) for v in (bar.o, bar.h, bar.l, bar.c)]
-        if None in ohlc:
-            continue
-        o, h, l, c = ohlc
-        if not l <= min(o, c) <= max(o, c) <= h:
-            continue  # an inconsistent candle is not trusted
-        out.append((t, o, h, l, c))
-    return out
+    for v in (bar.o, bar.h, bar.l, bar.c):
+        if not _valid_number(v) or v < tick:
+            return None
+        out.append(round(round(v / tick) * tick, 2))
+    o, h, l, c = out
+    if not l <= min(o, c) <= max(o, c) <= h:
+        return None
+    return o, h, l, c
 
 
-def run(ex: Exchange, symbol: str, bars: list, gap_start: datetime,
-        gap_end: datetime) -> Changes:
-    """Replay `bars` with gap_start <= bar.t < gap_end for `symbol` (times already IST-aware)."""
-    for bar in bars:
-        if not _aware(getattr(bar, "t", None)):
-            raise ValueError("bar times must be timezone-aware datetimes")
-    usable = _usable_bars(ex, bars, gap_start, gap_end)
-    changes = Changes()
-    for t, o, h, l, c in usable:
-        if t >= ex._clock.squareoff_at(t.date()):
-            changes = changes.merge(_square_off(ex, symbol, t, o))
-        for order in _eligible(ex, symbol, t):
+def _minutes(ex: Exchange, bars_by_symbol: dict, gap_start: datetime,
+             gap_end: datetime) -> tuple[dict, int]:
+    """({minute: {symbol: (o, h, l, c)}}, skipped count).
+
+    Candles outside the gap or on an already closed day are ignored (not counted). Candles
+    outside the session, with invalid or inconsistent prices, or repeating a minute already
+    taken for that symbol (the first one wins) are skipped and counted.
+    """
+    st, clock, tick = ex.state, ex._clock, ex._config.tick
+    minutes: dict = {}
+    skipped = 0
+    for symbol, bars in bars_by_symbol.items():
+        for bar in bars:
+            t = bar.t.astimezone(IST)
+            if not gap_start <= t < gap_end or t.date().isoformat() in st.closed_days:
+                continue
+            ohlc = _prices(bar, tick) if clock.is_open(t) else None
+            slot = minutes.setdefault(t, {})
+            if ohlc is None or symbol in slot:
+                skipped += 1
+                continue
+            slot[symbol] = ohlc
+    return {t: slot for t, slot in minutes.items() if slot}, skipped
+
+
+def run(ex: Exchange, bars_by_symbol: dict, gap_start: datetime, gap_end: datetime) -> Changes:
+    """Replay validated candles (see Exchange.catch_up_many)."""
+    st, clock = ex.state, ex._clock
+    symbols = set(bars_by_symbol)
+    minutes, skipped = _minutes(ex, bars_by_symbol, gap_start, gap_end)
+    changes, day = Changes(), None
+    for t in sorted(minutes):
+        if t.date() != day:
+            day = t.date()
+            changes = changes.merge(_close_days(ex, symbols, day - timedelta(days=1), gap_start))
+        slot = minutes[t]
+        if t >= clock.squareoff_at(day):
+            for symbol in sorted(slot):
+                changes = changes.merge(_square_off(ex, symbol, day, t, slot[symbol][0]))
+        orders = sorted((o for o in st.orders.values()
+                         if o.status == Status.OPEN and o.symbol in slot
+                         and o.placed_at.date() == day and o.placed_at <= t),
+                        key=lambda o: (_GROUP[o.type], o.placed_at))
+        for order in orders:
             if order.status == Status.OPEN:
+                o, h, l, _ = slot[order.symbol]
                 changes = changes.merge(_check_order(ex, order, t, o, h, l))
-    if usable:
-        t, c = usable[-1][0], usable[-1][4]
-        last = ex.state.last_ticks.get(symbol)
-        at = t + timedelta(minutes=1)
-        if last is None or last.at < at:
-            ex.state.last_ticks[symbol] = PriceTick(symbol, c, at)
-        ex._advance_mark(t.date())
-    if changes.fills:
+        for symbol, (_, _, _, c) in slot.items():
+            last = st.last_ticks.get(symbol)
+            if last is None or last.at < t + _MINUTE:
+                st.last_ticks[symbol] = PriceTick(symbol, c, t + _MINUTE)
+    end = gap_end.date()
+    if gap_end <= clock.close_at(end):  # only a day whose close is inside the gap
+        end -= timedelta(days=1)
+    changes = changes.merge(_close_days(ex, symbols, end, gap_start))
+    if minutes:
+        ex._advance_mark(max(minutes).date())
+    if any(f.source == SOURCE for f in changes.fills):
         changes = changes.merge(Changes(notes=[NOTE]))
+    if skipped:
+        changes = changes.merge(Changes(notes=[f"Skipped {skipped} candles"]))
     return changes
-
-
-def _eligible(ex: Exchange, symbol: str, t: datetime) -> list[Order]:
-    """OPEN orders for `symbol` that this minute may fill: placed the same day (DAY validity)
-    and no later than the minute's start. Stops, then limits, then market; each by placed_at."""
-    orders = [o for o in ex.state.orders.values()
-              if o.status == Status.OPEN and o.symbol == symbol
-              and o.placed_at.date() == t.date() and o.placed_at <= t]
-    return sorted(orders, key=lambda o: (_GROUP[o.type], o.placed_at))
 
 
 def _fill(ex: Exchange, order: Order, t: datetime, ref: float, price: float) -> Changes:
@@ -130,16 +149,59 @@ def _check_order(ex: Exchange, order: Order, t: datetime, o: float, h: float,
     return _fill(ex, order, t, ref, round(price, 2))
 
 
-def _square_off(ex: Exchange, symbol: str, t: datetime, o: float) -> Changes:
-    """The missed 15:10 square-off for `symbol`: cancel its user MIS orders and sell each MIS
-    position at sell_fill(this minute's open). Does not mark squared_off_days."""
-    st, cfg, d = ex.state, ex._config, t.date()
-    keys = [k for k in st.positions if k[1] == symbol]
-    changes = ex._square_off(t, d, keys, symbol=symbol)
-    price = round(sell_fill(o, cfg.slippage_pct, cfg.tick), 2)
-    prefix = f"squareoff-{d.isoformat()}-{symbol}-"
+def _square_off(ex: Exchange, symbol: str, d: date, at: datetime,
+                bar_open: float | None) -> Changes:
+    """Square off `symbol`'s MIS lots for day `d` at `at`; does not mark squared_off_days.
+
+    bar_open given (the 15:10 candle): only MIS orders placed on `d` and lots dated `d`, sold
+    at sell_fill(bar_open). Otherwise (the day ended without a 15:10 candle): MIS orders and
+    lots dated `d` or earlier, sold at the day's last known price (_fill_squareoff).
+    """
+    st, cfg = ex.state, ex._config
+
+    def ours(day: date) -> bool:
+        return day == d if bar_open is not None else day <= d
+
+    changes = Changes()
     for order in ex._open_orders():
-        if (order.square_off and order.product == Product.MIS and order.symbol == symbol
-                and order.client_order_id.startswith(prefix) and order.placed_at <= t):
-            changes = changes.merge(_fill(ex, order, t, o, price))
+        if (order.symbol == symbol and order.product == Product.MIS and not order.square_off
+                and ours(order.placed_at.date())):
+            changes = changes.merge(ex._cancel_at_fill(order, st.wallets[order.wallet_id], at,
+                                                       "MIS square-off"))
+    pending = [o for o in ex._open_orders()
+               if o.square_off and o.symbol == symbol and o.placed_at <= at
+               and o.client_order_id == ex._squareoff_id(d.isoformat(), symbol, o.wallet_id)]
+    for (wallet_id, held_symbol), pos in list(st.positions.items()):
+        qty = sum(lot.qty for lot in pos.lots if ours(lot.at.date()))
+        if (held_symbol == symbol and qty > 0
+                and not any(o.wallet_id == wallet_id for o in pending)):
+            order = ex._new_squareoff(at, d, wallet_id, symbol, qty)
+            changes = changes.merge(Changes(orders=[order]))
+            pending.append(order)
+    for order in pending:
+        if bar_open is not None:
+            price = round(sell_fill(bar_open, cfg.slippage_pct, cfg.tick), 2)
+            changes = changes.merge(_fill(ex, order, at, bar_open, price))
+        else:
+            ch = ex._fill_squareoff(order, at, d, same_day_price=True, source=SOURCE)
+            if ch.fills:
+                ch = ch.merge(Changes(notes=[LAST_PRICE_NOTE]))
+            changes = changes.merge(ch)
+    return changes
+
+
+def _close_days(ex: Exchange, symbols: set, upto: date, gap_start: datetime) -> Changes:
+    """Square off, oldest day first, every day <= `upto` on which one of `symbols` still has
+    MIS lots or OPEN user MIS orders, at that day's last known price."""
+    st = ex.state
+    days = {lot.at.date() for (_, sym), pos in st.positions.items() if sym in symbols
+            for lot in pos.lots if lot.at.date() <= upto}
+    days |= {o.placed_at.date() for o in st.orders.values()
+             if o.status == Status.OPEN and o.symbol in symbols and o.product == Product.MIS
+             and not o.square_off and o.placed_at.date() <= upto}
+    changes = Changes()
+    for d in sorted(days):
+        at = max(ex._clock.close_at(d), gap_start)
+        for symbol in sorted(symbols):
+            changes = changes.merge(_square_off(ex, symbol, d, at, None))
     return changes
