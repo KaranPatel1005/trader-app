@@ -27,7 +27,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from engine.nsecore import IST
+from engine.core import IST
 
 from backend.exchange.exchange import _order_key, _valid_number
 from backend.exchange.models import Changes, Order, OrderType, PriceTick, Product, Side, Status

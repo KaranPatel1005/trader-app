@@ -2,7 +2,7 @@ import datetime as dt
 import pytest
 
 from engine.calendar import SessionClock, load_holidays
-from engine.nsecore import IST
+from engine.core import IST
 from backend.exchange.models import ExchangeConfig, OrderRequest, OrderType, Product, Side
 
 

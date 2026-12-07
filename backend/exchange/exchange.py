@@ -6,7 +6,7 @@ from datetime import date, datetime
 from typing import Callable
 
 from engine.calendar import SessionClock
-from engine.nsecore import IST
+from engine.core import IST
 
 from backend.exchange.charges import leg_charges
 from backend.exchange.models import (

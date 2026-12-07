@@ -1,6 +1,6 @@
 import datetime as dt, pytest
 from engine.calendar import SessionClock, load_holidays
-from engine.nsecore import IST
+from engine.core import IST
 def ist(s): return dt.datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=IST)
 C = SessionClock(load_holidays())
 

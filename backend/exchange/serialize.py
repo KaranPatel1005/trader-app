@@ -19,7 +19,7 @@ import math
 from dataclasses import fields
 from datetime import date, datetime
 
-from engine.nsecore import IST
+from engine.core import IST
 
 from backend.exchange.exchange import MAX_QTY, SQUAREOFF_PREFIX
 from backend.exchange.models import (

@@ -1,7 +1,7 @@
 """Pure pricing rules for the practice exchange."""
 import math
 
-from engine.nsecore import round_down_tick, round_up_tick
+from engine.core import round_down_tick, round_up_tick
 
 from backend.exchange.models import Side
 

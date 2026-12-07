@@ -11,7 +11,7 @@ from backend.exchange import (
     Exchange, ExchangeConfig, OrderRequest, OrderType, PriceTick, Product, Side, Status,
     state_from_dict, state_to_dict,
 )
-from engine.nsecore import Bar
+from engine.core import Bar
 from tests.exchange.conftest import ist
 
 DAY = "2026-12-08"

@@ -11,7 +11,7 @@ from backend.exchange import (
     state_from_dict, state_to_dict,
 )
 from engine.calendar import SessionClock, load_holidays
-from engine.nsecore import IST, Bar
+from engine.core import IST, Bar
 
 DAY = dt.date(2026, 12, 8)
 NEXT = dt.date(2026, 12, 9)

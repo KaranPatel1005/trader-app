@@ -7,7 +7,7 @@ import pytest
 from backend.exchange.exchange import Exchange
 from backend.exchange.models import Changes, PriceTick, Side, Status
 from backend.exchange.rules import buy_fill, sell_fill
-from engine.nsecore import Bar
+from engine.core import Bar
 from tests.exchange.conftest import ist
 
 DAY = "2026-12-08"

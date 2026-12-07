@@ -3,14 +3,14 @@ import datetime as dt
 import json
 from pathlib import Path
 
-from engine import nsecore
+from engine import core
 
 _DEFAULT_PATH = Path(__file__).parent / "data" / "nse_holidays.json"
 
 
 def load_holidays(path: str | None = None) -> dict[str, str]:
-    """Holidays from the JSON file (`{"holidays": {date: name}}`) merged over nsecore.HOLIDAYS_2026."""
-    holidays = dict(nsecore.HOLIDAYS_2026)
+    """Holidays from the JSON file (`{"holidays": {date: name}}`) merged over core.HOLIDAYS_2026."""
+    holidays = dict(core.HOLIDAYS_2026)
     with open(path or _DEFAULT_PATH) as f:
         holidays.update(json.load(f).get("holidays", {}))
     return holidays
@@ -29,7 +29,7 @@ class SessionClock:
     def _check_aware(now: dt.datetime) -> dt.datetime:
         if now.tzinfo is None:
             raise ValueError("naive datetime not allowed; use an IST-aware datetime")
-        return now.astimezone(nsecore.IST)
+        return now.astimezone(core.IST)
 
     def calendar_loaded(self, d: dt.date) -> bool:
         return d.year in self._years
@@ -40,17 +40,17 @@ class SessionClock:
 
     def is_open(self, now: dt.datetime) -> bool:
         now = self._check_aware(now)
-        return self.is_trading_day(now.date()) and nsecore.OPEN <= now.time() < nsecore.CLOSE
+        return self.is_trading_day(now.date()) and core.OPEN <= now.time() < core.CLOSE
 
     def mis_entries_allowed(self, now: dt.datetime) -> bool:
         now = self._check_aware(now)
         return self.is_open(now) and now.time() < self.mis_entry_cutoff
 
     def squareoff_at(self, d: dt.date) -> dt.datetime:
-        return dt.datetime.combine(d, self.squareoff, tzinfo=nsecore.IST)
+        return dt.datetime.combine(d, self.squareoff, tzinfo=core.IST)
 
     def close_at(self, d: dt.date) -> dt.datetime:
-        return dt.datetime.combine(d, nsecore.CLOSE, tzinfo=nsecore.IST)
+        return dt.datetime.combine(d, core.CLOSE, tzinfo=core.IST)
 
     def next_open(self, now: dt.datetime) -> dt.datetime | None:
         now = self._check_aware(now)
@@ -58,7 +58,7 @@ class SessionClock:
             d = now.date() + dt.timedelta(days=i)
             if not self.is_trading_day(d):
                 continue
-            opening = dt.datetime.combine(d, nsecore.OPEN, tzinfo=nsecore.IST)
+            opening = dt.datetime.combine(d, core.OPEN, tzinfo=core.IST)
             if opening > now:
                 return opening
         return None
