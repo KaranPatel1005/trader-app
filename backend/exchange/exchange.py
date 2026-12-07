@@ -1,4 +1,4 @@
-"""The practice exchange: order placement, modify and cancel (fills arrive in later tasks)."""
+"""The practice exchange: order placement, modify, cancel and live fills."""
 from __future__ import annotations
 
 import math
@@ -10,9 +10,10 @@ from engine.nsecore import IST
 
 from backend.exchange.charges import leg_charges
 from backend.exchange.models import (
-    Changes, ExchangeConfig, ExchangeState, Order, OrderRequest, OrderType, Product, Side,
-    Status, Wallet,
+    Changes, ExchangeConfig, ExchangeState, Fill, Holding, Lot, Order, OrderRequest, OrderType,
+    Position, PriceTick, Product, Side, Status, Trade, Wallet,
 )
+from backend.exchange.rules import buy_fill, limit_fill, sell_fill, stop_triggered
 from backend.exchange.rules import on_tick as price_on_tick
 
 MAX_PRICE = 10_000_000
@@ -24,6 +25,14 @@ _STOP_TYPES = (OrderType.SL, OrderType.SLM)
 
 def _valid_qty(qty) -> bool:
     return isinstance(qty, int) and not isinstance(qty, bool) and 1 <= qty <= MAX_QTY
+
+
+def _member(enum, value):
+    """`value` as a member of `enum`, or None if it is not one (never raises)."""
+    try:
+        return enum(value)
+    except (ValueError, TypeError):
+        return None
 
 
 def _valid_number(p) -> bool:
@@ -89,9 +98,12 @@ class Exchange:
         only checks 1, 3, 4, 6 and 8-11).
         """
         cfg, clock, st = self._config, self._clock, self._state
+        side, product, type = _member(Side, side), _member(Product, product), _member(OrderType, type)
+        if side is None or product is None or type is None:
+            return "Invalid order", 0.0, None, None
         if not _valid_qty(qty):
             return "Quantity must be a whole number of at least 1", 0.0, None, None
-        if symbol not in cfg.universe:
+        if not self._known_symbol(symbol):
             return "Symbol not in the playground list", 0.0, None, None
         if type in (OrderType.LIMIT, OrderType.SL) and limit_price is None:
             return "Limit price is required", 0.0, None, None
@@ -178,7 +190,8 @@ class Exchange:
         if req.wallet_id not in st.wallets:
             raise ValueError(f"Unknown wallet {req.wallet_id}")
         order = Order(self._new_id("o"), req.user_id, req.wallet_id, req.client_order_id,
-                      req.symbol, req.side, req.product, req.type, req.qty, req.limit_price,
+                      req.symbol, _member(Side, req.side), _member(Product, req.product),
+                      _member(OrderType, req.type), req.qty, req.limit_price,
                       req.trigger_price, Status.OPEN, now, now)
         if st.wallets[req.wallet_id].user_id != req.user_id:
             reason, blocked, limit, trigger = "Not your wallet", 0.0, None, None
@@ -191,6 +204,7 @@ class Exchange:
         if reason is None:
             order.limit_price, order.trigger_price = limit, trigger
         else:
+            order.symbol = req.symbol if self._known_symbol(req.symbol) else None
             order.qty = req.qty if _valid_qty(req.qty) else 0
             order.limit_price = self._clean_price(req.limit_price)
             order.trigger_price = self._clean_price(req.trigger_price)
@@ -199,10 +213,13 @@ class Exchange:
             order.reject_reason = reason
             return Changes(orders=[order])
         wallet = st.wallets[req.wallet_id]
-        if req.side == Side.BUY:
+        if order.side == Side.BUY:
             order.blocked_cash = blocked
             wallet.blocked_cash = round(wallet.blocked_cash + blocked, 2)
         return Changes(orders=[order], wallets=[wallet])
+
+    def _known_symbol(self, symbol) -> bool:
+        return isinstance(symbol, str) and symbol in self._config.universe
 
     def _clean_price(self, p) -> float | None:
         """A price that passes the basic checks, normalised to the tick; otherwise None."""
@@ -256,3 +273,131 @@ class Exchange:
         order.qty, order.limit_price, order.trigger_price = new_qty, new_limit, new_trigger
         order.updated_at = now
         return Changes(orders=[order], wallets=[wallet])
+
+    # ---- live fills --------------------------------------------------------------
+
+    def on_tick(self, tick: PriceTick) -> Changes:
+        """Store a live price and fill that symbol's OPEN orders, oldest first."""
+        at = self._require_aware(tick.at)
+        st = self._state
+        if not self._known_symbol(tick.symbol):
+            return Changes()
+        if not _valid_number(tick.ltp) or tick.ltp <= 0:
+            return Changes()
+        last = st.last_ticks.get(tick.symbol)
+        if last is not None and at < last.at:
+            return Changes()
+        tick = PriceTick(tick.symbol, tick.ltp, at)
+        st.last_ticks[tick.symbol] = tick
+        if not self._clock.is_open(at):
+            return Changes()
+        open_orders = sorted((o for o in st.orders.values()
+                              if o.status == Status.OPEN and o.symbol == tick.symbol),
+                             key=lambda o: o.placed_at)
+        changes = Changes()
+        for order in open_orders:
+            changes = changes.merge(self._check_order(order, tick))
+        return changes
+
+    def _check_order(self, order: Order, tick: PriceTick) -> Changes:
+        cfg, ltp = self._config, tick.ltp
+        market = (buy_fill(ltp, cfg.slippage_pct, cfg.tick) if order.side == Side.BUY
+                  else sell_fill(ltp, cfg.slippage_pct, cfg.tick))
+        price, triggered_now = None, False
+        if order.type == OrderType.MARKET:
+            if tick.at > order.placed_at:
+                price = market
+        elif order.type == OrderType.SLM:
+            if stop_triggered(order.side, order.trigger_price, ltp):
+                price = market
+        else:
+            if order.type == OrderType.SL and not order.triggered:
+                if not stop_triggered(order.side, order.trigger_price, ltp):
+                    return Changes()
+                order.triggered = triggered_now = True
+                order.updated_at = tick.at
+            price = limit_fill(order.side, order.limit_price, ltp)
+        if price is None:
+            return Changes(orders=[order]) if triggered_now else Changes()
+        price = round(price, 2)
+        if order.side == Side.BUY:
+            return self._fill_buy(order, tick, price)
+        return self._fill_sell(order, tick, price)
+
+    def _book(self, product: Product) -> dict:
+        return self._state.positions if product == Product.MIS else self._state.holdings
+
+    def _rates(self, product: Product):
+        return self._config.intraday if product == Product.MIS else self._config.delivery
+
+    def _book_changes(self, product: Product, item: Position) -> dict:
+        return {"positions": [item]} if product == Product.MIS else {"holdings": [item]}
+
+    def _cancel_at_fill(self, order: Order, wallet: Wallet, at: datetime, reason: str) -> Changes:
+        wallet.blocked_cash = round(wallet.blocked_cash - order.blocked_cash, 2)
+        order.blocked_cash = 0.0
+        order.status = Status.CANCELLED
+        order.updated_at = at
+        order.reject_reason = reason
+        return Changes(orders=[order], wallets=[wallet])
+
+    def _record_fill(self, order: Order, tick: PriceTick, price: float, charges: dict) -> Fill:
+        order.status = Status.FILLED
+        order.updated_at = tick.at
+        return Fill(self._new_id("f"), order.id, order.user_id, order.wallet_id, order.symbol,
+                    order.side, order.product, order.qty, price, tick.ltp, tick.at, "live",
+                    charges)
+
+    def _fill_buy(self, order: Order, tick: PriceTick, price: float) -> Changes:
+        wallet = self._state.wallets[order.wallet_id]
+        charges = leg_charges(Side.BUY, order.qty, price, self._rates(order.product))
+        cost = round(order.qty * price + charges["total"], 2)
+        wallet.blocked_cash = round(wallet.blocked_cash - order.blocked_cash, 2)
+        order.blocked_cash = 0.0
+        if cost > wallet.free_cash:
+            return self._cancel_at_fill(order, wallet, tick.at,
+                                        "Not enough free cash at the fill price")
+        wallet.cash = round(wallet.cash - cost, 2)
+        book = self._book(order.product)
+        key = (order.wallet_id, order.symbol)
+        held = book.get(key)
+        if held is None:
+            cls = Position if order.product == Product.MIS else Holding
+            held = book[key] = cls(order.wallet_id, order.user_id, order.symbol)
+        held.lots.append(Lot(order.qty, price, charges["total"]))
+        fill = self._record_fill(order, tick, price, charges)
+        return Changes(orders=[order], fills=[fill], wallets=[wallet],
+                       **self._book_changes(order.product, held))
+
+    def _fill_sell(self, order: Order, tick: PriceTick, price: float) -> Changes:
+        wallet = self._state.wallets[order.wallet_id]
+        book = self._book(order.product)
+        key = (order.wallet_id, order.symbol)
+        held = book.get(key)
+        if held is None or held.qty < order.qty:
+            return self._cancel_at_fill(order, wallet, tick.at, "No shares left to sell")
+        charges = leg_charges(Side.SELL, order.qty, price, self._rates(order.product))
+        sell_total = charges["total"]
+        wallet.cash = round(wallet.cash + order.qty * price - sell_total, 2)
+        fill = self._record_fill(order, tick, price, charges)
+        trades, remaining, sell_left = [], order.qty, sell_total
+        while remaining:
+            lot = held.lots[0]
+            take = min(lot.qty, remaining)
+            buy_c = round(lot.charges * take / lot.qty, 2)
+            remaining -= take
+            # the last slice takes what is left, so the slices add up to the leg's total
+            sell_c = round(sell_total * take / order.qty, 2) if remaining else round(sell_left, 2)
+            sell_left -= sell_c
+            gross = round(take * (price - lot.price), 2)
+            trades.append(Trade(self._new_id("t"), order.user_id, order.wallet_id, order.symbol,
+                                order.product, take, lot.price, price, buy_c, sell_c, gross,
+                                round(gross - buy_c - sell_c, 2), fill.id, tick.at))
+            lot.charges = round(lot.charges - buy_c, 2)
+            lot.qty -= take
+            if lot.qty == 0:
+                held.lots.pop(0)
+        if held.qty == 0:
+            del book[key]
+        return Changes(orders=[order], fills=[fill], wallets=[wallet], trades=trades,
+                       **self._book_changes(order.product, held))

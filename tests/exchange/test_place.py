@@ -6,7 +6,7 @@ import pytest
 
 from backend.exchange.charges import INTRADAY, leg_charges
 from backend.exchange.exchange import Exchange
-from backend.exchange.models import PriceTick, Side, Status
+from backend.exchange.models import OrderRequest, OrderType, PriceTick, Product, Side, Status
 from tests.exchange.conftest import ist
 
 
@@ -309,3 +309,42 @@ def test_open_wallet_rejects_tiny_and_huge(setup, amount):
     ex, _ = setup()
     with pytest.raises(ValueError):
         ex.open_wallet("u9", amount, ist("2026-12-08 10:00"))
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("side", float("nan")), ("side", "FOO"), ("side", None),
+    ("product", float("nan")), ("product", "FOO"), ("product", None),
+    ("type", float("nan")), ("type", "FOO"), ("type", None),
+])
+def test_invalid_enum_rejected_on_place(setup, field, bad):
+    ex, w = setup()
+    values = dict(side=Side.BUY, product=Product.MIS, type=OrderType.MARKET)
+    values[field] = bad
+    r = OrderRequest("u1", w, "c1", "TCS", values["side"], values["product"], values["type"], 1)
+    o = ex.place(r, ist("2026-12-08 10:00")).orders[0]
+    assert o.status == Status.REJECTED
+    assert o.reject_reason == "Invalid order"
+    assert getattr(o, field) is None
+    assert ex.state.wallets[w].blocked_cash == 0
+    json.dumps(dataclasses.asdict(o), default=str, allow_nan=False)
+
+
+def test_rejected_order_with_bad_symbol_stores_none(setup, req):
+    ex, _ = setup()
+    r = OrderRequest("u1", "w1", "c1", float("nan"), Side.BUY, Product.MIS, OrderType.MARKET, 1)
+    o = ex.place(r, ist("2026-12-08 10:00")).orders[0]
+    assert o.status == Status.REJECTED
+    assert o.symbol is None
+    json.dumps(dataclasses.asdict(o), default=str, allow_nan=False)
+
+
+def test_invalid_type_rejected_on_modify(setup, req):
+    ex, w = setup()
+    t = ist("2026-12-08 10:00")
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), t).orders[0]
+    blocked = o.blocked_cash
+    ex.state.orders[o.id].type = "FOO"
+    ch = ex.modify(o.id, "u1", t, limit_price=3880.0)
+    assert ch.notes == ["Invalid order"]
+    assert ex.state.orders[o.id].limit_price == 3890.0
+    assert ex.state.wallets[w].blocked_cash == blocked
