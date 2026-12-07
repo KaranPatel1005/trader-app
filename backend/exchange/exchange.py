@@ -419,3 +419,71 @@ class Exchange:
             del book[key]
         return Changes(orders=[order], fills=[fill], wallets=[wallet], trades=trades,
                        **self._book_changes(order.product, held))
+
+    # ---- end of session ----------------------------------------------------------
+
+    def on_time(self, now: datetime) -> Changes:
+        """Run the 15:10 MIS square-off and the 15:30 close, each once per trading day."""
+        now = self._require_aware(now)
+        st, clock, d = self._state, self._clock, now.date()
+        if not clock.calendar_loaded(d):
+            return Changes(notes=["Calendar not loaded"])
+        if not clock.is_trading_day(d):
+            return Changes()
+        day = d.isoformat()
+        changes = Changes()
+        if now >= clock.squareoff_at(d) and day not in st.squared_off_days:
+            changes = changes.merge(self._square_off(now, day))
+            st.squared_off_days.add(day)
+        if now >= clock.close_at(d) and day not in st.closed_days:
+            changes = changes.merge(self._close_day(now))
+            st.closed_days.add(day)
+        return changes
+
+    def _open_orders(self) -> list[Order]:
+        return sorted((o for o in self._state.orders.values() if o.status == Status.OPEN),
+                      key=lambda o: o.placed_at)
+
+    def _square_off(self, now: datetime, day: str) -> Changes:
+        st, changes = self._state, Changes()
+        for order in self._open_orders():
+            if order.product == Product.MIS:
+                changes = changes.merge(self._cancel_at_fill(
+                    order, st.wallets[order.wallet_id], now, "MIS square-off"))
+        for (wallet_id, symbol), pos in list(st.positions.items()):
+            if pos.qty <= 0:
+                continue
+            user_id = st.wallets[wallet_id].user_id
+            client_order_id = f"squareoff-{day}-{symbol}-{wallet_id}"
+            if any(o.user_id == user_id and o.client_order_id == client_order_id
+                   for o in st.orders.values()):
+                continue
+            order = Order(self._new_id("o"), user_id, wallet_id, client_order_id, symbol,
+                          Side.SELL, Product.MIS, OrderType.MARKET, pos.qty, None, None,
+                          Status.OPEN, now, now, blocked_cash=0.0, square_off=True)
+            st.orders[order.id] = order
+            changes = changes.merge(Changes(orders=[order]))
+        return changes
+
+    def _close_day(self, now: datetime) -> Changes:
+        st, cfg, changes = self._state, self._config, Changes()
+        for order in self._open_orders():
+            if not order.square_off:
+                continue
+            last = st.last_ticks.get(order.symbol)
+            if last is not None:
+                ref = last.ltp
+            else:
+                held = st.positions.get((order.wallet_id, order.symbol))
+                if held is None or not held.lots:
+                    changes = changes.merge(self._cancel_at_fill(
+                        order, st.wallets[order.wallet_id], now, "No shares left to sell"))
+                    continue
+                ref = held.lots[-1].price
+            price = round(sell_fill(ref, cfg.slippage_pct, cfg.tick), 2)
+            changes = changes.merge(self._fill_sell(order, PriceTick(order.symbol, ref, now), price))
+            changes = changes.merge(Changes(notes=["Square-off used the last known price"]))
+        for order in self._open_orders():
+            changes = changes.merge(self._cancel_at_fill(
+                order, st.wallets[order.wallet_id], now, "Day ended"))
+        return changes
