@@ -280,6 +280,22 @@ if set(_STATE) != _STATE_FIELDS:
 
 # ---- meaning ------------------------------------------------------------------------------
 
+_NEEDS_LIMIT = (OrderType.LIMIT, OrderType.SL)
+_NEEDS_TRIGGER = (OrderType.SL, OrderType.SLM)
+
+
+def _check_prices(o: Order, where: str) -> None:
+    """The price-by-type rules of Exchange._validate: a price the type needs is present and
+    > 0 (MONEY already made it finite); a price it does not use is None."""
+    for name, needed in (("limit_price", o.type in _NEEDS_LIMIT),
+                         ("trigger_price", o.type in _NEEDS_TRIGGER)):
+        price = getattr(o, name)
+        if needed and (price is None or price <= 0):
+            _fail(where, f"a {o.type.value} order needs a {name} > 0")
+        if not needed and price is not None:
+            _fail(where, f"a {o.type.value} order has no {name}")
+
+
 def _check_state(st: ExchangeState) -> None:
     """Raise ValueError unless the decoded state is one the engine could have built."""
     def owner(obj, where, same_user=True):
@@ -297,10 +313,15 @@ def _check_state(st: ExchangeState) -> None:
         owner(o, where, same_user=o.status != Status.REJECTED)
         if o.status != Status.REJECTED and None in (o.symbol, o.side, o.product, o.type):
             _fail(where, "only a rejected order may lack a symbol, side, product or type")
-        if not (0 if o.status == Status.REJECTED else 1) <= o.qty <= MAX_QTY:
+        # place()/modify() cap a user order at MAX_QTY. A system square-off sells a whole
+        # position, a sum of buys, so only the int range of INT bounds it.
+        if o.qty < (0 if o.status == Status.REJECTED else 1) or (
+                not o.square_off and o.qty > MAX_QTY):
             _fail(where, f"qty out of range: {o.qty}")
-        if o.status != Status.OPEN and o.blocked_cash != 0:
-            _fail(where, f"a {o.status.value} order must not block cash")
+        if o.status != Status.REJECTED:
+            _check_prices(o, where)
+        if (o.status != Status.OPEN or o.side != Side.BUY) and o.blocked_cash != 0:
+            _fail(where, "only an OPEN BUY order may block cash")
         if o.status == Status.OPEN and o.side == Side.BUY:
             open_buys[o.wallet_id] = open_buys.get(o.wallet_id, 0.0) + o.blocked_cash
         if not 0 <= o.seq < st.order_seq:

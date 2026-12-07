@@ -225,6 +225,8 @@ def saved(config, clock, ids):
     ex.on_tick(PriceTick("INFY", 1500.0, t("10:00", 2)))
     ex.place(OrderRequest("u1", "w1", "c2", "TCS", Side.BUY, Product.CNC, OrderType.LIMIT, 2,
                           3800.0), t("10:00", 3))  # o3, OPEN
+    ex.place(OrderRequest("u1", "w1", "c3", "TCS", Side.SELL, Product.MIS, OrderType.LIMIT, 1,
+                          4000.0), t("10:00", 4))  # o4, OPEN SELL
     d = state_to_dict(ex.state)
     state_from_dict(copy.deepcopy(d))  # the untouched state loads
     return d
@@ -279,6 +281,16 @@ TAMPER = {
     "NaN tick price": _set("last_ticks", "TCS", "ltp", float("nan")),
     "infinite lot price": _lot("price", float("inf")),
     "negative order blocked cash": _set("orders", "o3", "blocked_cash", -1.0),
+    "OPEN SELL blocking cash": _set("orders", "o4", "blocked_cash", 5.0),
+    # prices by type (what _validate requires)
+    "OPEN LIMIT without a limit": _set("orders", "o3", "limit_price", None),
+    "OPEN SL without a trigger": lambda d: rec(d, "orders", "o3").update(type="SL"),
+    "OPEN SL-M without a trigger": lambda d: rec(d, "orders", "o3").update(
+        type="SL-M", limit_price=None),
+    "LIMIT with a trigger": _set("orders", "o3", "trigger_price", 3700.0),
+    "MARKET with a limit": _set("orders", "o1", "limit_price", 3900.0),
+    "LIMIT price 0": _set("orders", "o4", "limit_price", 0.0),
+    "user order above MAX_QTY": _set("orders", "o4", "qty", 10_000_001),
     # lots
     "lot qty 0": _lot("qty", 0),
     "lot qty negative": _lot("qty", -3),
@@ -324,3 +336,72 @@ def test_rejected_order_for_another_wallet_round_trips(config, clock, ids):
     o = ex.place(buy("u2", "w1", "c1", 1), t("10:00", 1)).orders[0]
     assert o.status == Status.REJECTED and o.reject_reason == "Not your wallet"
     assert state_from_dict(state_to_dict(ex.state)) == ex.state
+
+
+# ---- fix round 2: states the engine reaches must load ------------------------------------
+
+PENNY = ExchangeConfig(frozenset({"PENNY"}))
+
+
+def _two_max_buys(clock):
+    """Two MIS buys of MAX_QTY each (each within the entry limit): a 20,000,000 position."""
+    ids = Ids()
+    ex = Exchange(PENNY, clock, ids)
+    ex.open_wallet("u1", 1_000_000_000, t("09:00"))
+    ex.on_tick(PriceTick("PENNY", 0.05, t("10:00")))
+    for i in range(2):
+        o = ex.place(OrderRequest("u1", "w1", f"c{i}", "PENNY", Side.BUY, Product.MIS,
+                                  OrderType.MARKET, 10_000_000), t("10:00", 1 + i)).orders[0]
+        assert o.status == Status.OPEN
+    ex.on_tick(PriceTick("PENNY", 0.05, t("10:00", 5)))
+    assert ex.state.positions[("w1", "PENNY")].qty == 20_000_000
+    return ex, ids
+
+
+def _round_trips(ex, ids, config, clock):
+    """The state saves, loads, and the loaded engine saves the same state."""
+    b = reloaded(ex, ids.copy(), config, clock)
+    assert state_to_dict(b.state) == state_to_dict(ex.state)
+
+
+@pytest.mark.parametrize("how", ["on_time", "catch_up", "next_day"])
+def test_square_off_above_max_qty_round_trips(how, clock):
+    ex, ids = _two_max_buys(clock)
+    if how == "on_time":
+        ex.on_time(t("15:10"))  # queues one square-off for the whole position
+        _round_trips(ex, ids, PENNY, clock)
+        ex.on_tick(PriceTick("PENNY", 0.05, t("15:10", 2)))
+    elif how == "catch_up":
+        bar_ = Bar(t("15:10"), 0.05, 0.05, 0.05, 0.05, 1)
+        ex.catch_up_many({"PENNY": [bar_]}, t("15:09"), t("15:11"))
+    else:  # the day is closed by the next day's first call
+        ex.on_tick(PriceTick("PENNY", 0.05, ist("2026-12-09 09:15")))
+    [sq] = [o for o in ex.state.orders.values() if o.square_off]
+    assert sq.qty == 20_000_000 and sq.status == Status.FILLED
+    assert ex.state.positions == {}
+    _round_trips(ex, ids, PENNY, clock)
+
+
+def test_open_orders_of_every_type_round_trip_through_cancel(config, clock):
+    """Every order type, OPEN, saved and loaded; a SELL is cancelled and the state reloads."""
+    ids = Ids()
+    ex = Exchange(config, clock, ids)
+    ex.open_wallet("u1", 1000000, t("09:00"))
+    ex.on_tick(PriceTick("TCS", 3900.0, t("10:00")))
+    ex.place(buy("u1", "w1", "c0", 10), t("10:00", 1))
+    ex.on_tick(PriceTick("TCS", 3900.0, t("10:00", 2)))
+    reqs = [("c1", Side.BUY, OrderType.LIMIT, 3800.0, None),
+            ("c2", Side.BUY, OrderType.SL, 4001.0, 4000.0),
+            ("c3", Side.BUY, OrderType.SLM, None, 4000.0),
+            ("c4", Side.SELL, OrderType.LIMIT, 4000.0, None),
+            ("c5", Side.SELL, OrderType.SL, 3799.0, 3800.0),
+            ("c6", Side.SELL, OrderType.SLM, None, 3800.0)]
+    for cid, side, typ, limit, trigger in reqs:
+        o = ex.place(OrderRequest("u1", "w1", cid, "TCS", side, Product.MIS, typ, 1, limit,
+                                  trigger), t("10:00", 3)).orders[0]
+        assert o.status == Status.OPEN, cid
+    _round_trips(ex, ids, config, clock)
+    sell = next(o for o in ex.state.orders.values() if o.client_order_id == "c4")
+    ex.cancel(sell.id, "u1", t("10:00", 4))
+    ex.on_tick(PriceTick("TCS", 3901.0, t("10:00", 6)))
+    _round_trips(ex, ids, config, clock)
