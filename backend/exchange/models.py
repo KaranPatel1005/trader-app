@@ -1,0 +1,209 @@
+"""Data model for the practice exchange. Pure dataclasses, no I/O."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, fields
+from datetime import datetime
+from enum import Enum
+
+
+class Side(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class Product(str, Enum):
+    MIS = "MIS"
+    CNC = "CNC"
+
+
+class OrderType(str, Enum):
+    MARKET = "MARKET"
+    LIMIT = "LIMIT"
+    SL = "SL"
+    SLM = "SL-M"
+
+
+class Status(str, Enum):
+    OPEN = "OPEN"
+    FILLED = "FILLED"
+    CANCELLED = "CANCELLED"
+    REJECTED = "REJECTED"
+
+
+@dataclass(frozen=True)
+class PriceTick:
+    symbol: str
+    ltp: float
+    at: datetime
+
+
+@dataclass(frozen=True)
+class OrderRequest:
+    user_id: str
+    wallet_id: str
+    client_order_id: str
+    symbol: str
+    side: Side
+    product: Product
+    type: OrderType
+    qty: int
+    limit_price: float | None = None
+    trigger_price: float | None = None
+
+
+@dataclass
+class Order:
+    id: str
+    user_id: str
+    wallet_id: str
+    client_order_id: str
+    symbol: str
+    side: Side
+    product: Product
+    type: OrderType
+    qty: int
+    limit_price: float | None
+    trigger_price: float | None
+    status: Status
+    placed_at: datetime
+    updated_at: datetime
+    triggered: bool = False
+    blocked_cash: float = 0.0
+    reject_reason: str | None = None
+    square_off: bool = False
+
+
+@dataclass
+class Fill:
+    id: str
+    order_id: str
+    user_id: str
+    wallet_id: str
+    symbol: str
+    side: Side
+    product: Product
+    qty: int
+    price: float
+    ltp: float
+    at: datetime
+    source: str  # "live" or "catch_up"
+    charges: dict
+
+
+@dataclass
+class Lot:
+    qty: int
+    price: float
+    charges: float  # remaining buy-leg charges for this lot
+
+
+@dataclass
+class Wallet:
+    id: str
+    user_id: str
+    start_amount: float
+    cash: float
+    blocked_cash: float = 0.0
+
+    @property
+    def free_cash(self) -> float:
+        return round(self.cash - self.blocked_cash, 2)
+
+
+@dataclass
+class Position:
+    """An open MIS position, held as FIFO buy lots."""
+    wallet_id: str
+    user_id: str
+    symbol: str
+    lots: list[Lot] = field(default_factory=list)
+
+    @property
+    def qty(self) -> int:
+        return sum(lot.qty for lot in self.lots)
+
+    @property
+    def avg_price(self) -> float:
+        q = self.qty
+        return sum(lot.qty * lot.price for lot in self.lots) / q if q else 0.0
+
+
+@dataclass
+class Holding(Position):
+    """A CNC (delivery) holding; same shape as Position."""
+
+
+@dataclass
+class Trade:
+    id: str
+    user_id: str
+    wallet_id: str
+    symbol: str
+    product: Product
+    qty: int
+    buy_price: float
+    sell_price: float
+    buy_charges: float
+    sell_charges: float
+    gross: float
+    net: float
+    sell_fill_id: str
+    closed_at: datetime
+
+
+@dataclass
+class ExchangeState:
+    wallets: dict[str, Wallet]
+    orders: dict[str, Order]
+    positions: dict[tuple[str, str], Position]
+    holdings: dict[tuple[str, str], Holding]
+    last_ticks: dict[str, PriceTick]
+    squared_off_days: set[str]
+    closed_days: set[str]
+
+    @classmethod
+    def empty(cls) -> ExchangeState:
+        return cls({}, {}, {}, {}, {}, set(), set())
+
+
+def _key_id(x):
+    return x.id
+
+
+def _key_pos(x):
+    return (x.wallet_id, x.symbol)
+
+
+@dataclass
+class Changes:
+    orders: list = field(default_factory=list)
+    fills: list = field(default_factory=list)
+    wallets: list = field(default_factory=list)
+    positions: list = field(default_factory=list)
+    holdings: list = field(default_factory=list)
+    trades: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+
+    def merge(self, other: Changes) -> Changes:
+        """Combine two change sets; items with the same identity collapse to the latest."""
+        keys = {"orders": _key_id, "fills": _key_id, "wallets": _key_id, "trades": _key_id,
+                "positions": _key_pos, "holdings": _key_pos, "notes": lambda n: n}
+        out = {}
+        for f in fields(self):
+            merged: dict = {}
+            for item in getattr(self, f.name) + getattr(other, f.name):
+                k = keys[f.name](item)
+                merged.pop(k, None)  # latest wins, and moves to the end
+                merged[k] = item
+            out[f.name] = list(merged.values())
+        return Changes(**out)
+
+
+@dataclass(frozen=True)
+class ExchangeConfig:
+    universe: frozenset[str]
+    tick: float = 0.05
+    slippage_pct: float = 0.05
+    market_buffer_pct: float = 1.0
+    stale_seconds: int = 60
+    # intraday / delivery Rates fields are added in Task 3

@@ -1,0 +1,27 @@
+"""Pure pricing rules for the practice exchange."""
+from engine.nsecore import round_down_tick, round_up_tick
+
+from backend.exchange.models import Side
+
+
+def on_tick(price: float, tick: float = 0.05) -> bool:
+    n = price / tick
+    return abs(n - round(n)) * tick < 1e-6
+
+
+def buy_fill(ltp: float, slippage_pct: float, tick: float) -> float:
+    return round_up_tick(ltp * (1 + slippage_pct / 100), tick)
+
+
+def sell_fill(ltp: float, slippage_pct: float, tick: float) -> float:
+    return round_down_tick(ltp * (1 - slippage_pct / 100), tick)
+
+
+def stop_triggered(side: Side, trigger: float, ltp: float) -> bool:
+    return ltp >= trigger if side == Side.BUY else ltp <= trigger
+
+
+def limit_fill(side: Side, limit: float, ltp: float) -> float | None:
+    if side == Side.BUY:
+        return min(limit, ltp) if ltp <= limit else None
+    return max(limit, ltp) if ltp >= limit else None
