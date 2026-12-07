@@ -166,3 +166,95 @@ def test_naive_datetime_raises(setup, req):
         ex.modify(o.id, "u1", naive, qty=2)
     with pytest.raises(ValueError):
         ex.open_wallet("u3", 100, naive)
+
+
+def test_sub_tick_price_rejected_on_place(setup, req):
+    ex, w = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=1e-7), ist("2026-12-08 10:00")).orders[0]
+    assert o.status == Status.REJECTED
+    assert o.reject_reason == "Price must be a multiple of ₹0.05"
+    assert ex.state.wallets[w].blocked_cash == 0
+
+
+def test_sub_tick_price_rejected_on_modify(setup, req):
+    ex, w = setup()
+    t = ist("2026-12-08 10:00")
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), t).orders[0]
+    blocked = o.blocked_cash
+    ch = ex.modify(o.id, "u1", t, limit_price=1e-7)
+    assert ch.notes == ["Price must be a multiple of ₹0.05"]
+    assert ex.state.orders[o.id].blocked_cash == blocked
+    assert ex.state.orders[o.id].limit_price == 3890.0
+    assert ex.state.wallets[w].blocked_cash == blocked
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), "100", True])
+def test_invalid_price_rejected_on_place(setup, req, bad):
+    ex, w = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=bad), ist("2026-12-08 10:00")).orders[0]
+    assert o.status == Status.REJECTED
+    assert o.reject_reason == "Invalid price"
+    assert ex.state.wallets[w].blocked_cash == 0
+
+
+def test_nan_price_rejected_on_modify(setup, req):
+    ex, w = setup()
+    t = ist("2026-12-08 10:00")
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), t).orders[0]
+    blocked = o.blocked_cash
+    ch = ex.modify(o.id, "u1", t, limit_price=float("nan"))
+    assert ch.notes == ["Invalid price"]
+    assert ex.state.orders[o.id].limit_price == 3890.0
+    assert ex.state.wallets[w].blocked_cash == blocked
+
+
+def test_near_tick_price_stored_normalised(setup, req):
+    ex, _ = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0000009), ist("2026-12-08 10:00")).orders[0]
+    assert o.status == Status.OPEN
+    assert o.limit_price == 3890.0
+
+
+@pytest.mark.parametrize("amount", [float("nan"), -1000, 0, float("inf"), True])
+def test_open_wallet_rejects_bad_amounts(setup, amount):
+    ex, _ = setup()
+    with pytest.raises(ValueError):
+        ex.open_wallet("u9", amount, ist("2026-12-08 10:00"))
+
+
+def test_unused_price_field_rejected_on_place(setup, req):
+    ex, w = setup()
+    t = ist("2026-12-08 10:00")
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0, trigger=3895.0), t).orders[0]
+    assert o.reject_reason == "Price not used by this order type"
+    o = ex.place(req("c2", "TCS", "BUY", "MIS", "SL-M", 1, limit=3890.0, trigger=3950.0), t).orders[0]
+    assert o.reject_reason == "Price not used by this order type"
+    o = ex.place(req("c3", "TCS", "BUY", "MIS", "MARKET", 1, limit=3890.0), t).orders[0]
+    assert o.reject_reason == "Price not used by this order type"
+    assert ex.state.wallets[w].blocked_cash == 0
+
+
+def test_unused_price_field_rejected_on_modify(setup, req):
+    ex, w = setup()
+    t = ist("2026-12-08 10:00")
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), t).orders[0]
+    blocked = o.blocked_cash
+    ch = ex.modify(o.id, "u1", t, trigger_price=3800.0)
+    assert ch.notes == ["Price not used by this order type"]
+    assert ex.state.orders[o.id].trigger_price is None
+    assert ex.state.wallets[w].blocked_cash == blocked
+
+
+def test_utc_aware_now_is_converted_to_ist(setup, req):
+    ex, _ = setup()
+    now_utc = ist("2026-12-08 10:00").astimezone(dt.timezone.utc)
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), now_utc).orders[0]
+    assert o.status == Status.OPEN
+    assert o.placed_at.utcoffset() == ist("2026-12-08 10:00").utcoffset()
+    assert o.placed_at.hour == 10
+
+
+def test_is_stale_naive_raises(setup):
+    ex, _ = setup()
+    with pytest.raises(ValueError):
+        ex.is_stale("TCS", dt.datetime(2026, 12, 8, 10, 0))

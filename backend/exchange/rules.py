@@ -1,10 +1,16 @@
 """Pure pricing rules for the practice exchange."""
+import math
+
 from engine.nsecore import round_down_tick, round_up_tick
 
 from backend.exchange.models import Side
 
 
 def on_tick(price: float, tick: float = 0.05) -> bool:
+    if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price):
+        return False
+    if price < tick - 1e-6:
+        return False
     n = price / tick
     return abs(n - round(n)) * tick < 1e-6
 

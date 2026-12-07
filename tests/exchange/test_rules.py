@@ -16,3 +16,9 @@ def test_triggers_and_limits():
     assert stop_triggered(Side.BUY, 510.0, 510.0) and not stop_triggered(Side.BUY, 510.0, 509.95)
     assert limit_fill(Side.BUY, 500.0, 499.5) == 499.5 and limit_fill(Side.BUY, 500.0, 500.05) is None
     assert limit_fill(Side.SELL, 530.0, 531.0) == 531.0 and limit_fill(Side.SELL, 530.0, 529.95) is None
+
+
+def test_on_tick_rejects_junk_and_sub_tick_prices():
+    for bad in (1e-7, float("nan"), float("inf"), True, "100", 0.0, -1.0):
+        assert not on_tick(bad)
+    assert on_tick(3890.0000009) and on_tick(0.05)
