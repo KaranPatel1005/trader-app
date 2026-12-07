@@ -23,6 +23,14 @@ MAX_WALLET = 1_000_000_000
 _STOP_TYPES = (OrderType.SL, OrderType.SLM)
 
 
+def _share(total: float, done: int, take: int, whole: int) -> float:
+    """The slice of `total` for units done..done+take out of `whole`, by cumulative rounding.
+
+    Every slice is >= 0 and the slices of one split always add up exactly to `total`.
+    """
+    return round(round(total * (done + take) / whole, 2) - round(total * done / whole, 2), 2)
+
+
 def _valid_qty(qty) -> bool:
     return isinstance(qty, int) and not isinstance(qty, bool) and 1 <= qty <= MAX_QTY
 
@@ -90,12 +98,18 @@ class Exchange:
 
     def _validate(self, *, wallet_id: str, symbol: str, side: Side, product: Product,
                   type: OrderType, qty, limit_price, trigger_price, now: datetime,
-                  exclude_order_id: str | None = None, entry_checks: bool = True
+                  exclude_order_id: str | None = None, entry_checks: bool = True,
+                  stop_check: bool = True
                   ) -> tuple[str | None, float, float | None, float | None]:
-        """Return (reject reason or None, cash to block). The first failure wins.
+        """Return (reject reason or None, cash to block, limit, trigger). The first failure wins.
 
-        entry_checks=False skips the calendar and MIS cutoff checks (modify re-runs
-        only checks 1, 3, 4, 6 and 8-11).
+        Check order: side/product/type are enum members; qty; symbol in the universe; required
+        prices present; no unused price; prices valid, > 0 and on the tick; calendar loaded*;
+        market open; MIS entry cutoff / square-off*; price live; stop not already crossed**;
+        SL limit on the far side of the trigger; free cash (BUY) or free shares (SELL).
+
+        * skipped when entry_checks=False (modify).
+        ** skipped when stop_check=False (modify of an SL that has already triggered).
         """
         cfg, clock, st = self._config, self._clock, self._state
         side, product, type = _member(Side, side), _member(Product, product), _member(OrderType, type)
@@ -138,9 +152,9 @@ class Exchange:
             return "Price not live right now", 0.0, None, None
         ltp = st.last_ticks[symbol].ltp
         if type in _STOP_TYPES:
-            if side == Side.SELL and not trigger_price < ltp:
+            if stop_check and side == Side.SELL and not trigger_price < ltp:
                 return "Trigger price already crossed", 0.0, None, None
-            if side == Side.BUY and not trigger_price > ltp:
+            if stop_check and side == Side.BUY and not trigger_price > ltp:
                 return "Trigger price already crossed", 0.0, None, None
             if type == OrderType.SL:
                 if side == Side.SELL and limit_price > trigger_price:
@@ -257,13 +271,17 @@ class Exchange:
             return err
         if order.type == OrderType.MARKET:
             return Changes(notes=["Market orders cannot be modified"])
+        if (order.triggered and trigger_price is not None
+                and trigger_price != order.trigger_price):
+            return Changes(notes=["Order already triggered"])
         new_qty = order.qty if qty is None else qty
         new_limit = order.limit_price if limit_price is None else limit_price
         new_trigger = order.trigger_price if trigger_price is None else trigger_price
         reason, blocked, new_limit, new_trigger = self._validate(
             wallet_id=order.wallet_id, symbol=order.symbol, side=order.side,
             product=order.product, type=order.type, qty=new_qty, limit_price=new_limit,
-            trigger_price=new_trigger, now=now, exclude_order_id=order.id, entry_checks=False)
+            trigger_price=new_trigger, now=now, exclude_order_id=order.id, entry_checks=False,
+            stop_check=not order.triggered)
         if reason is not None:
             return Changes(notes=[reason])
         wallet = self._state.wallets[order.wallet_id]
@@ -279,15 +297,16 @@ class Exchange:
     def on_tick(self, tick: PriceTick) -> Changes:
         """Store a live price and fill that symbol's OPEN orders, oldest first."""
         at = self._require_aware(tick.at)
-        st = self._state
+        st, step = self._state, self._config.tick
         if not self._known_symbol(tick.symbol):
             return Changes()
-        if not _valid_number(tick.ltp) or tick.ltp <= 0:
+        if not _valid_number(tick.ltp) or tick.ltp < step:
             return Changes()
         last = st.last_ticks.get(tick.symbol)
         if last is not None and at < last.at:
             return Changes()
-        tick = PriceTick(tick.symbol, tick.ltp, at)
+        ltp = round(round(tick.ltp / step) * step, 2)  # snap an off-tick price to the nearest tick
+        tick = PriceTick(tick.symbol, ltp, at)
         st.last_ticks[tick.symbol] = tick
         if not self._clock.is_open(at):
             return Changes()
@@ -300,13 +319,14 @@ class Exchange:
         return changes
 
     def _check_order(self, order: Order, tick: PriceTick) -> Changes:
+        if tick.at <= order.placed_at:
+            return Changes()  # a tick from before (or at) placement never fills or triggers
         cfg, ltp = self._config, tick.ltp
         market = (buy_fill(ltp, cfg.slippage_pct, cfg.tick) if order.side == Side.BUY
                   else sell_fill(ltp, cfg.slippage_pct, cfg.tick))
         price, triggered_now = None, False
         if order.type == OrderType.MARKET:
-            if tick.at > order.placed_at:
-                price = market
+            price = market
         elif order.type == OrderType.SLM:
             if stop_triggered(order.side, order.trigger_price, ltp):
                 price = market
@@ -330,7 +350,7 @@ class Exchange:
     def _rates(self, product: Product):
         return self._config.intraday if product == Product.MIS else self._config.delivery
 
-    def _book_changes(self, product: Product, item: Position) -> dict:
+    def _book_changes(self, product: Product, item: Position | Holding) -> dict:
         return {"positions": [item]} if product == Product.MIS else {"holdings": [item]}
 
     def _cancel_at_fill(self, order: Order, wallet: Wallet, at: datetime, reason: str) -> Changes:
@@ -380,15 +400,13 @@ class Exchange:
         sell_total = charges["total"]
         wallet.cash = round(wallet.cash + order.qty * price - sell_total, 2)
         fill = self._record_fill(order, tick, price, charges)
-        trades, remaining, sell_left = [], order.qty, sell_total
-        while remaining:
+        trades, sold = [], 0
+        while sold < order.qty:
             lot = held.lots[0]
-            take = min(lot.qty, remaining)
-            buy_c = round(lot.charges * take / lot.qty, 2)
-            remaining -= take
-            # the last slice takes what is left, so the slices add up to the leg's total
-            sell_c = round(sell_total * take / order.qty, 2) if remaining else round(sell_left, 2)
-            sell_left -= sell_c
+            take = min(lot.qty, order.qty - sold)
+            buy_c = _share(lot.charges, lot.qty - take, take, lot.qty)  # total minus the part kept
+            sell_c = _share(sell_total, sold, take, order.qty)
+            sold += take
             gross = round(take * (price - lot.price), 2)
             trades.append(Trade(self._new_id("t"), order.user_id, order.wallet_id, order.symbol,
                                 order.product, take, lot.price, price, buy_c, sell_c, gross,

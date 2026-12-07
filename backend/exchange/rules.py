@@ -19,11 +19,12 @@ def on_tick(price: float, tick: float = 0.05) -> bool:
 
 
 def buy_fill(ltp: float, slippage_pct: float, tick: float) -> float:
-    return round_up_tick(ltp * (1 + slippage_pct / 100), tick)
+    return max(tick, round_up_tick(ltp * (1 + slippage_pct / 100), tick))
 
 
 def sell_fill(ltp: float, slippage_pct: float, tick: float) -> float:
-    return round_down_tick(ltp * (1 - slippage_pct / 100), tick)
+    """Never below one tick, so shares never leave for 0."""
+    return max(tick, round_down_tick(ltp * (1 - slippage_pct / 100), tick))
 
 
 def stop_triggered(side: Side, trigger: float, ltp: float) -> bool:

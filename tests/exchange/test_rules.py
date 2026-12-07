@@ -27,3 +27,8 @@ def test_on_tick_rejects_junk_and_sub_tick_prices():
 def test_on_tick_huge_values_do_not_raise():
     assert not on_tick(1e308)
     assert not on_tick(10**400)
+
+
+def test_fill_prices_never_drop_below_one_tick():
+    assert sell_fill(0.05, 0.05, 0.05) == 0.05
+    assert buy_fill(0.05, 0.05, 0.05) == 0.1
