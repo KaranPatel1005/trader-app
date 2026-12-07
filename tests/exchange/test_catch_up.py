@@ -559,8 +559,11 @@ def test_crossing_close_runs_full_day_close(setup, req):
     i = ex.place(req("c2", "INFY", "BUY", "CNC", "SL-M", 1, trigger=1550.0),
                  secs(T0, 31)).orders[0]
     assert ex.state.wallets[w].blocked_cash > 0
-    ch = ex.catch_up_many({"TCS": [bar("14:00", 3880, 3885, 3875, 3880)]}, GAP_START,
-                          ist(f"{DAY} 15:40"))
+    with pytest.raises(ValueError, match="INFY"):  # INFY has an OPEN order on the day
+        ex.catch_up_many({"TCS": [bar("14:00", 3880, 3885, 3875, 3880)]}, GAP_START,
+                         ist(f"{DAY} 15:40"))
+    ch = ex.catch_up_many({"TCS": [bar("14:00", 3880, 3885, 3875, 3880)], "INFY": []},
+                          GAP_START, ist(f"{DAY} 15:40"))
     for order in (o, i):
         stored = ex.state.orders[order.id]
         assert stored.status == Status.CANCELLED and stored.reject_reason == "Day ended"
@@ -568,3 +571,109 @@ def test_crossing_close_runs_full_day_close(setup, req):
     assert ex.state.wallets[w].blocked_cash == 0
     assert DAY in ex.state.squared_off_days and DAY in ex.state.closed_days
     assert ex.state.latest_day == DAY
+
+
+# ---- fix round 3 ---------------------------------------------------------------------------
+
+def test_partly_seen_first_minute_not_replayed(setup, req):
+    ex, w = setup()  # repro t7r/rep_mid.py
+    ex.place(req("b", "INFY", "BUY", "CNC", "MARKET", 10, wallet=w), secs(T0, 5))
+    ex.on_tick(PriceTick("INFY", 1500.0, secs(T0, 10)))
+    o = ex.place(req("s", "INFY", "SELL", "CNC", "SL", 10, limit=1485.0, trigger=1490.0,
+                     wallet=w), secs(T0, 20)).orders[0]
+    ex.on_tick(PriceTick("INFY", 1500.0, ist(f"{DAY} 10:05")))
+    ex.on_tick(PriceTick("INFY", 1480.0, secs(ist(f"{DAY} 10:05"), 20)))  # triggers live
+    assert ex.state.orders[o.id].triggered
+    bars = [bar("10:05", 1500, 1500, 1470, 1475), bar("10:06", 1474, 1476, 1460, 1462),
+            bar("10:07", 1460, 1461, 1440, 1445)]
+    ch = ex.catch_up_many({"INFY": bars}, ist(f"{DAY} 10:05"), ist(f"{DAY} 10:30"))
+    assert ch.fills == [] and ex.state.orders[o.id].status == Status.OPEN
+    assert ex.state.last_ticks["INFY"] == PriceTick("INFY", 1445.0, ist(f"{DAY} 10:08"))
+
+
+def test_minute_still_forming_at_gap_end_left_to_live_feed(setup, req):
+    ex, w = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3890.0), T0).orders[0]
+    gap_end = secs(ist(f"{DAY} 10:05"), 30)
+    bars = [bar("10:04", 3900, 3901, 3899, 3900), bar("10:05", 3890, 3890, 3880, 3885)]
+    ch = ex.catch_up_many({"TCS": bars}, GAP_START, gap_end)
+    assert ch.fills == [] and ch.notes == []
+    assert ex.state.last_ticks["TCS"].at == ist(f"{DAY} 10:05") <= gap_end
+    ch = ex.on_tick(PriceTick("TCS", 3885.0, secs(gap_end, 10)))
+    [f] = ch.fills
+    assert f.order_id == o.id and f.source == "live"
+
+
+def test_sl_opening_beyond_limit_fills_at_limit_when_minute_returns(setup, req):
+    ex, w = setup()  # repro t7r/rep_sl.py
+    ex.on_tick(PriceTick("INFY", 1500.0, ist(f"{DAY} 14:27")))
+    o = ex.place(req("c0", "INFY", "BUY", "CNC", "SL", 5, limit=1530.5, trigger=1526.5),
+                 secs(ist(f"{DAY} 14:27"), 40)).orders[0]
+    ch = ex.catch_up_many({"INFY": [bar("14:28", 1534.10, 1541.80, 1527.65, 1528.80)]},
+                          ist(f"{DAY} 14:28"), ist(f"{DAY} 15:00"))
+    [f] = ch.fills
+    assert f.order_id == o.id and f.price == 1530.5
+    # opened beyond the limit and never came back: only triggers
+    ex2, w2 = setup()
+    ex2.on_tick(PriceTick("INFY", 1500.0, ist(f"{DAY} 14:27")))
+    o2 = ex2.place(req("c0", "INFY", "BUY", "CNC", "SL", 5, limit=1530.5, trigger=1526.5,
+                       wallet=w2), secs(ist(f"{DAY} 14:27"), 40)).orders[0]
+    ch = ex2.catch_up_many({"INFY": [bar("14:28", 1534.10, 1541.80, 1531.0, 1535.0)]},
+                           ist(f"{DAY} 14:28"), ist(f"{DAY} 15:00"))
+    assert ch.fills == [] and ex2.state.orders[o2.id].triggered
+
+
+def test_live_queued_squareoff_is_reused_not_duplicated(setup):
+    ex, w = setup(mis_qty=10)
+    queued = ist(f"{DAY} 15:10") + dt.timedelta(seconds=30)
+    ex.on_time(queued)  # the feed was down: the square-off waits for a price
+    [sq] = [o for o in ex.state.orders.values() if o.square_off]
+    bars = [bar("15:10", 3910, 3915, 3905, 3912), bar("15:11", 3920, 3925, 3915, 3920)]
+    ch = ex.catch_up_many({"TCS": bars}, GAP_START, GAP_END)
+    assert [o.id for o in ex.state.orders.values() if o.square_off] == [sq.id]
+    [f] = ch.fills
+    assert f.order_id == sq.id and f.at == ist(f"{DAY} 15:11")
+    assert f.price == sell_fill(3920, 0.05, 0.05)
+
+
+def test_missing_symbol_on_a_closed_day_raises(setup, req):
+    ex, w = setup(mis_qty=10)  # TCS has an MIS lot on DAY
+    before = copy.deepcopy(ex.state)
+    bars = [bar("11:00", 1500, 1500, 1500, 1500)]
+    with pytest.raises(ValueError, match="TCS"):
+        ex.catch_up_many({"INFY": bars}, GAP_START, ist(f"{NEXT} 09:20"))
+    with pytest.raises(ValueError, match="TCS"):
+        ex.catch_up("INFY", bars, GAP_START, ist(f"{NEXT} 09:20"))
+    assert ex.state == before
+    ch = ex.catch_up_many({"INFY": bars, "TCS": []}, GAP_START, ist(f"{NEXT} 09:20"))
+    [f] = ch.fills
+    assert f.price == sell_fill(3900, 0.05, 0.05) and LAST_PRICE in ch.notes
+
+
+def test_overlapping_calls_match_single_call_day_sets(setup):
+    bars = [bar("11:00", 3900, 3901, 3899, 3900), bar("10:00", 3910, 3911, 3909, 3910, day=NEXT)]
+    out = []
+    for cuts in ([ist(f"{NEXT} 11:00")], [ist(f"{DAY} 12:00"), ist(f"{NEXT} 09:30"),
+                                          ist(f"{NEXT} 11:00")]):
+        ex, w = setup()
+        for end in cuts:
+            ex.catch_up_many({"TCS": bars}, GAP_START, end)
+        out.append((ex.state.squared_off_days, ex.state.closed_days, ex.state.latest_day,
+                    ex.state.last_ticks["TCS"]))
+    assert out[0] == out[1]
+    assert out[0][1] == {DAY} and out[0][2] == NEXT
+
+
+def test_mid_minute_split_replays_the_cut_minute_once(setup, req):
+    bars = [bar("10:04", 3900, 3901, 3899, 3900), bar("10:05", 3895, 3895, 3885, 3890)]
+    fills = []
+    for cuts in ([(GAP_START, ist(f"{DAY} 10:30"))],
+                 [(GAP_START, secs(ist(f"{DAY} 10:05"), 28)),
+                  (secs(ist(f"{DAY} 10:05"), 11), ist(f"{DAY} 10:30"))]):
+        ex, w = setup()
+        ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3890.0, wallet=w), T0)
+        got = []
+        for a, b in cuts:
+            got += [(f.price, f.at) for f in ex.catch_up_many({"TCS": bars}, a, b).fills]
+        fills.append(got)
+    assert fills[0] == fills[1] == [(3890.0, ist(f"{DAY} 10:05"))]
