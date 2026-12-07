@@ -34,7 +34,7 @@ def setup(config, clock, ids, req):
         ex.state.last_ticks["TCS"] = PriceTick("TCS", 3900.0, T0)
         ex.state.last_ticks["INFY"] = PriceTick("INFY", 1500.0, T0)
         if mis_qty:
-            ex.place(req("b1", "TCS", "BUY", "MIS", "MARKET", mis_qty), T0)
+            ex.place(req("b1", "TCS", "BUY", "MIS", "MARKET", mis_qty, wallet=w), T0)
             ex.on_tick(PriceTick("TCS", 3900.0, secs(T0, 2)))
             assert ex.state.positions[(w, "TCS")].qty == mis_qty
         return ex, w
@@ -83,7 +83,8 @@ def test_sl_limit_applies_from_next_bar(setup, req):
     ex, w = setup(mis_qty=10)
     o = ex.place(req("s1", "TCS", "SELL", "MIS", "SL", 10, limit=3848.0, trigger=3850.0),
                  secs(T0, 30)).orders[0]
-    ch = ex.catch_up("TCS", [bar("10:05", 3860, 3860, 3845, 3846)], GAP_START, GAP_END)
+    # triggered, but the worse of trigger and open (3846) is beyond the limit: no fill yet
+    ch = ex.catch_up("TCS", [bar("10:05", 3846, 3846, 3845, 3846)], GAP_START, GAP_END)
     assert ch.fills == [] and NOTE not in ch.notes
     assert ex.state.orders[o.id].triggered and ex.state.orders[o.id].status == Status.OPEN
     ch = ex.catch_up("TCS", [bar("10:06", 3846, 3849, 3840, 3845)],
@@ -168,12 +169,13 @@ def test_two_day_gap_keeps_day_validity_and_squares_off_on_day(setup, req):
     [f] = ch.fills
     assert f.at == bars[0].t and f.price == sell_fill(3910, 0.05, 0.05)
     assert ex.state.orders[f.order_id].square_off
-    assert ex.state.orders[o.id].status == Status.OPEN  # D's order never fills on D+1
-    assert (w, "TCS") not in ex.state.holdings
-    assert ex.state.latest_day == NEXT
-    ch = ex.on_time(ist(f"{NEXT} 11:00"))
+    # D's order never fills on D+1: D's close at the date boundary ends it
     assert ex.state.orders[o.id].status == Status.CANCELLED
     assert ex.state.orders[o.id].reject_reason == "Day ended"
+    assert ex.state.orders[o.id] in ch.orders
+    assert (w, "TCS") not in ex.state.holdings
+    assert ex.state.latest_day == NEXT and DAY in ex.state.closed_days
+    ch = ex.on_time(ist(f"{NEXT} 11:00"))
     assert ch.trades == [] and ex.state.wallets[w].blocked_cash == 0
 
 
@@ -395,7 +397,7 @@ def test_gap_ending_after_close_squares_off_that_day(setup, req):
                      ist(f"{DAY} 15:31"))
     assert [f.price for f in ch.fills] == [sell_fill(3880, 0.05, 0.05)]
     assert ex.state.orders[user.id].reject_reason == "MIS square-off"
-    assert ex.state.squared_off_days == set()
+    assert ex.state.squared_off_days == ex.state.closed_days == {DAY}
 
 
 @pytest.mark.parametrize("order", [("TCS", "INFY"), ("INFY", "TCS")])
@@ -449,7 +451,7 @@ def test_duplicate_minute_keeps_first_bar(setup, req):
     ex, w = setup(mis_qty=10)
     o = ex.place(req("s1", "TCS", "SELL", "MIS", "SL", 10, limit=3848.0, trigger=3850.0),
                  secs(T0, 30)).orders[0]
-    bars = [bar("10:05", 3860, 3860, 3845, 3846), bar("10:05", 3849, 3849, 3840, 3845)]
+    bars = [bar("10:05", 3846, 3846, 3845, 3846), bar("10:05", 3849, 3849, 3840, 3845)]
     ch = ex.catch_up("TCS", bars, GAP_START, GAP_END)
     assert ch.fills == [] and ex.state.orders[o.id].triggered
     assert ch.notes == ["Skipped 1 candles"]
@@ -487,3 +489,82 @@ def test_limit_sell_fills_at_limit_when_high_touches(setup, req):
 def test_is_stale_with_unhashable_symbol(setup):
     ex, w = setup()
     assert ex.is_stale(["TCS"], T0) is True
+
+
+# ---- fix round 2 ---------------------------------------------------------------------------
+
+def test_overlapping_calls_never_replay_seen_minutes(setup, req):
+    bars = [bar("10:05", 3950, 3990, 3940, 3960), bar("10:30", 4020, 4025, 4015, 4020),
+            bar("10:31", 4050, 4060, 4040, 4055), bar("10:40", 4050, 4060, 4040, 4055)]
+    results = []
+    for split in (False, True):
+        ex, w = setup()
+        o = ex.place(req("s", "TCS", "BUY", "CNC", "SL", 2, limit=4010.0, trigger=4000.0,
+                         wallet=w), secs(T0, 10)).orders[0]
+        if split:
+            ex.catch_up_many({"TCS": bars[:3]}, GAP_START, ist(f"{DAY} 10:35"))
+            assert ex.state.orders[o.id].triggered
+        ch = ex.catch_up_many({"TCS": bars}, GAP_START, ist(f"{DAY} 11:00"))
+        assert ch.fills == [] and not any(n.startswith("Skipped") for n in ch.notes)
+        stored = ex.state.orders[o.id]
+        results.append((stored.status, stored.triggered, ex.state.wallets[w].cash,
+                        ex.state.last_ticks["TCS"]))
+    assert results[0] == results[1]
+    assert results[0][:2] == (Status.OPEN, True)
+
+
+def test_same_gap_twice_gives_no_new_fills(setup, req):
+    ex, w = setup(mis_qty=10)
+    ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 2, limit=3890.0), secs(T0, 30))
+    ex.place(req("s1", "TCS", "SELL", "MIS", "SL-M", 10, trigger=3850.0), secs(T0, 31))
+    bars = {"TCS": [bar("10:05", 3895, 3900, 3885, 3890), bar("11:00", 3860, 3860, 3840, 3845)]}
+    first = ex.catch_up_many(bars, GAP_START, GAP_END)
+    assert len(first.fills) == 2
+    before = copy.deepcopy(ex.state)
+    again = ex.catch_up_many(bars, GAP_START, GAP_END)
+    assert again == Changes() and ex.state == before
+
+
+def test_sl_fills_in_trigger_minute_at_worse_of_trigger_and_open(setup, req):
+    ex, w = setup(mis_qty=10)
+    a = ex.place(req("s1", "TCS", "SELL", "MIS", "SL", 5, limit=3840.0, trigger=3850.0),
+                 secs(T0, 30)).orders[0]
+    b = ex.place(req("s2", "TCS", "SELL", "MIS", "SL", 5, limit=3840.0, trigger=3850.0),
+                 secs(T0, 31)).orders[0]
+    ch = ex.catch_up("TCS", [bar("10:05", 3860, 3860, 3835, 3838)], GAP_START, GAP_END)
+    assert [(f.order_id, f.price) for f in ch.fills] == [(a.id, 3850.0), (b.id, 3850.0)]
+    ex2, w2 = setup(mis_qty=10)
+    c = ex2.place(req("s1", "TCS", "SELL", "MIS", "SL", 10, limit=3840.0, trigger=3850.0,
+                      wallet=w2), secs(T0, 30)).orders[0]
+    ch = ex2.catch_up("TCS", [bar("10:05", 3845, 3846, 3835, 3838)], GAP_START, GAP_END)
+    assert [(f.order_id, f.price) for f in ch.fills] == [(c.id, 3845.0)]  # gap down to open
+
+
+def test_sl_triggered_before_1510_fills_then_squared_off(setup, req):
+    ex, w = setup()  # repro t7r/sl.py: live trading fills it, so catch-up must too
+    o = ex.place(req("s", "TCS", "BUY", "MIS", "SL", 10, limit=3960.0, trigger=3950.0),
+                 secs(T0, 10)).orders[0]
+    bars = [bar("15:05", 3900, 3955, 3900, 3950), bar("15:10", 3800, 3805, 3790, 3800)]
+    ch = ex.catch_up_many({"TCS": bars}, GAP_START, GAP_END)
+    assert [f.price for f in ch.fills] == [3950.0, sell_fill(3800, 0.05, 0.05)]
+    assert ch.fills[0].order_id == o.id and ex.state.orders[o.id].status == Status.FILLED
+    assert ex.state.orders[ch.fills[1].order_id].square_off
+    assert (w, "TCS") not in ex.state.positions
+
+
+def test_crossing_close_runs_full_day_close(setup, req):
+    ex, w = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0),
+                 secs(T0, 30)).orders[0]
+    i = ex.place(req("c2", "INFY", "BUY", "CNC", "SL-M", 1, trigger=1550.0),
+                 secs(T0, 31)).orders[0]
+    assert ex.state.wallets[w].blocked_cash > 0
+    ch = ex.catch_up_many({"TCS": [bar("14:00", 3880, 3885, 3875, 3880)]}, GAP_START,
+                          ist(f"{DAY} 15:40"))
+    for order in (o, i):
+        stored = ex.state.orders[order.id]
+        assert stored.status == Status.CANCELLED and stored.reject_reason == "Day ended"
+        assert stored in ch.orders and stored.updated_at == ist(f"{DAY} 15:30")
+    assert ex.state.wallets[w].blocked_cash == 0
+    assert DAY in ex.state.squared_off_days and DAY in ex.state.closed_days
+    assert ex.state.latest_day == DAY

@@ -4,15 +4,19 @@ Spec §6, "When the backend was offline". The money logic (cash and share checks
 P&L, cancels, system square-off orders and their fills) is the Exchange's own; this module only
 decides, minute by minute, which order fills and at what price.
 
-Every symbol's candles are merged by minute and replayed in time order, date by date:
-- Before the first minute of a later date, any MIS lot of an earlier day still held (that day
-  had no 15:10 candle) is squared off at its day's last known price (the day's last candle
-  close, or its last tick), and that day's MIS orders are cancelled. The same happens at the
-  end for every day whose close (15:30) is before gap_end.
+Every symbol's candles are merged by minute and replayed in time order, date by date. A
+candle whose minute ends at or before the symbol's last known price is never replayed.
+- Before the first minute of a later date, and at the end for every day whose close (15:30)
+  is before gap_end, the day gets its full close: MIS lots still held (no 15:10 candle) are
+  squared off at the day's last known price (its last candle close, or its last tick), its
+  MIS orders are cancelled "MIS square-off", its other OPEN orders "Day ended", and the day
+  is marked squared off and closed.
 - In a minute at or after 15:10, each symbol with a candle squares off its MIS lots dated that
   day at sell_fill(open).
 - Then the OPEN orders of the symbols with a candle in that minute, across symbols: stops
-  first (SL, SL-M), then LIMIT, then MARKET, each by placed_at.
+  first (SL, SL-M), then LIMIT, then MARKET, each by placed_at. A stop fills at the worse of
+  its trigger and the open (an SL only if that is within its limit; otherwise its limit
+  applies from the next minute).
 """
 from __future__ import annotations
 
@@ -57,17 +61,22 @@ def _minutes(ex: Exchange, bars_by_symbol: dict, gap_start: datetime,
              gap_end: datetime) -> tuple[dict, int]:
     """({minute: {symbol: (o, h, l, c)}}, skipped count).
 
-    Candles outside the gap or on an already closed day are ignored (not counted). Candles
-    outside the session, with invalid or inconsistent prices, or repeating a minute already
-    taken for that symbol (the first one wins) are skipped and counted.
+    Ignored and not counted (expected input): candles outside the gap, on an already closed
+    day, or already seen (the minute ends at or before the symbol's last known price, so
+    overlapping calls never replay the past). Skipped and counted: candles outside the
+    session, with invalid or inconsistent prices, or repeating a minute already taken for
+    that symbol (the first one wins).
     """
     st, clock, tick = ex.state, ex._clock, ex._config.tick
     minutes: dict = {}
     skipped = 0
     for symbol, bars in bars_by_symbol.items():
+        last = st.last_ticks.get(symbol)
         for bar in bars:
             t = bar.t.astimezone(IST)
             if not gap_start <= t < gap_end or t.date().isoformat() in st.closed_days:
+                continue
+            if last is not None and t + _MINUTE <= last.at:
                 continue
             ohlc = _prices(bar, tick) if clock.is_open(t) else None
             slot = minutes.setdefault(t, {})
@@ -81,13 +90,13 @@ def _minutes(ex: Exchange, bars_by_symbol: dict, gap_start: datetime,
 def run(ex: Exchange, bars_by_symbol: dict, gap_start: datetime, gap_end: datetime) -> Changes:
     """Replay validated candles (see Exchange.catch_up_many)."""
     st, clock = ex.state, ex._clock
-    symbols = set(bars_by_symbol)
     minutes, skipped = _minutes(ex, bars_by_symbol, gap_start, gap_end)
     changes, day = Changes(), None
     for t in sorted(minutes):
         if t.date() != day:
+            changes = changes.merge(_close_days(ex, t.date() - timedelta(days=1), gap_start,
+                                                day))
             day = t.date()
-            changes = changes.merge(_close_days(ex, symbols, day - timedelta(days=1), gap_start))
         slot = minutes[t]
         if t >= clock.squareoff_at(day):
             for symbol in sorted(slot):
@@ -107,7 +116,7 @@ def run(ex: Exchange, bars_by_symbol: dict, gap_start: datetime, gap_end: dateti
     end = gap_end.date()
     if gap_end <= clock.close_at(end):  # only a day whose close is inside the gap
         end -= timedelta(days=1)
-    changes = changes.merge(_close_days(ex, symbols, end, gap_start))
+    changes = changes.merge(_close_days(ex, end, gap_start, day))
     if minutes:
         ex._advance_mark(max(minutes).date())
     if any(f.source == SOURCE for f in changes.fills):
@@ -135,12 +144,16 @@ def _check_order(ex: Exchange, order: Order, t: datetime, o: float, h: float,
         trigger = order.trigger_price
         if not (h >= trigger if buy else l <= trigger):
             return Changes()
+        ref = max(trigger, o) if buy else min(trigger, o)  # the worse of trigger and open
         if order.type == OrderType.SL:
-            order.triggered = True  # its limit applies from the next minute
+            order.triggered = True
             order.updated_at = t
-            return Changes(orders=[order])
-        ref = max(trigger, o) if buy else min(trigger, o)
-        price = (buy_fill if buy else sell_fill)(ref, cfg.slippage_pct, cfg.tick)
+            limit = order.limit_price
+            if not (ref <= limit if buy else ref >= limit):
+                return Changes(orders=[order])  # its limit applies from the next minute
+            price = ref  # fills this minute, within its limit
+        else:
+            price = (buy_fill if buy else sell_fill)(ref, cfg.slippage_pct, cfg.tick)
     else:  # LIMIT, or an SL that has already triggered
         limit = order.limit_price
         if not (l <= limit if buy else h >= limit):
@@ -190,18 +203,32 @@ def _square_off(ex: Exchange, symbol: str, d: date, at: datetime,
     return changes
 
 
-def _close_days(ex: Exchange, symbols: set, upto: date, gap_start: datetime) -> Changes:
-    """Square off, oldest day first, every day <= `upto` on which one of `symbols` still has
-    MIS lots or OPEN user MIS orders, at that day's last known price."""
+def _close_days(ex: Exchange, upto: date, gap_start: datetime,
+                left: date | None) -> Changes:
+    """Run the full close, oldest day first, for every day <= `upto` that still has MIS lots or
+    OPEN orders, and for `left` (the day the replay just left) if it is <= `upto`.
+
+    For day D, at max(D's 15:30, gap_start): square off every symbol's MIS lots of D (or
+    earlier) at D's last known price and cancel its user MIS orders "MIS square-off"
+    (_square_off); then Exchange._close_day cancels D's other OPEN orders "Day ended" (unless
+    D was already closed); D joins squared_off_days and closed_days; the mark advances to D.
+    """
     st = ex.state
-    days = {lot.at.date() for (_, sym), pos in st.positions.items() if sym in symbols
-            for lot in pos.lots if lot.at.date() <= upto}
-    days |= {o.placed_at.date() for o in st.orders.values()
-             if o.status == Status.OPEN and o.symbol in symbols and o.product == Product.MIS
-             and not o.square_off and o.placed_at.date() <= upto}
+    days = {lot.at.date() for pos in st.positions.values() for lot in pos.lots}
+    days |= {o.placed_at.date() for o in st.orders.values() if o.status == Status.OPEN}
+    if left is not None:
+        days.add(left)
     changes = Changes()
-    for d in sorted(days):
+    for d in sorted(x for x in days if x <= upto):
         at = max(ex._clock.close_at(d), gap_start)
+        symbols = {sym for _, sym in st.positions} | {
+            o.symbol for o in st.orders.values() if o.status == Status.OPEN}
         for symbol in sorted(symbols):
             changes = changes.merge(_square_off(ex, symbol, d, at, None))
+        day = d.isoformat()
+        changes = changes.merge(ex._close_day(at, d, same_day_price=True,
+                                              end_day=day not in st.closed_days))
+        st.squared_off_days.add(day)
+        st.closed_days.add(day)
+        ex._advance_mark(d)
     return changes
