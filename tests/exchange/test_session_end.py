@@ -132,7 +132,7 @@ def test_close_note_once_for_many_squareoffs(setup, config, req):
 def test_close_without_last_tick_uses_newest_lot_price(setup, req):
     ex, w = setup(mis_qty=0)
     ex.state.positions[(w, "HAL")] = Position(w, "u1", "HAL",
-                                              [Lot(2, 100.0, 1.0), Lot(3, 110.0, 1.0)])
+                                              [Lot(2, 100.0, 1.0, T0), Lot(3, 110.0, 1.0, T0)])
     ex.on_time(SQ)
     ch = ex.on_time(CLOSE)
     assert ch.fills[0].price == sell_fill(110.0, 0.05, 0.05)
@@ -190,7 +190,7 @@ def test_before_squareoff_does_nothing(setup, req):
 def test_non_trading_day_does_nothing(config, clock, ids, when):
     ex = Exchange(config, clock, ids)
     ex.open_wallet("u1", 100000, ist(f"{DAY} 09:00"))
-    ex.state.positions[("w1", "TCS")] = Position("w1", "u1", "TCS", [Lot(5, 3900.0, 1.0)])
+    ex.state.positions[("w1", "TCS")] = Position("w1", "u1", "TCS", [Lot(5, 3900.0, 1.0, ist(when) - dt.timedelta(hours=5))])
     ch = ex.on_time(ist(when))
     assert ch == Changes()
     assert not squareoff_orders(ex)
@@ -408,3 +408,86 @@ def test_restored_state_starts_with_empty_scan_cache(setup, config, clock, ids):
     assert ex2._earlier_checked_for is None
     ch = ex2.on_time(ist(f"{NEXT} 09:20"))
     assert len(ch.trades) == 1 and DAY in ex2.state.closed_days
+
+
+# ---- fix round 3 -----------------------------------------------------------------
+
+def test_squareoff_cannot_be_cancelled_or_modified(setup):
+    ex, w = setup()
+    ex.on_time(SQ)
+    [o] = squareoff_orders(ex)
+    assert ex.cancel(o.id, "u1", secs(SQ, 1)) == Changes(notes=["System order cannot be changed"])
+    assert ex.modify(o.id, "u1", secs(SQ, 1), qty=1) == Changes(
+        notes=["System order cannot be changed"])
+    stored = ex.state.orders[o.id]
+    assert stored.status == Status.OPEN and stored.qty == 10 and stored.updated_at == SQ
+    ex.on_tick(PriceTick("TCS", 3910.0, secs(SQ, 3)))
+    assert ex.state.orders[o.id].status == Status.FILLED
+    assert (w, "TCS") not in ex.state.positions
+
+
+def test_cancelled_squareoff_lots_still_closed_later(setup, req):
+    ex, w = setup()
+    ex.on_time(SQ)
+    [o] = squareoff_orders(ex)
+    o.status = Status.CANCELLED  # forced: the API no longer allows it
+    ex.on_tick(PriceTick("TCS", 3910.0, secs(SQ, 5)))
+    ch = ex.on_time(CLOSE)  # safety net sells D's lots at the close
+    assert (w, "TCS") not in ex.state.positions and NOTE in ch.notes
+    # force a stale D lot past the close too, then trade on D+1
+    ex.state.positions[(w, "TCS")] = Position(w, "u1", "TCS", [Lot(10, 3900.0, 1.0, T0)])
+    nxt = ist(f"{NEXT} 09:20")
+    ch = ex.on_tick(PriceTick("TCS", 3920.0, nxt))
+    assert len(ch.trades) == 1 and ch.trades[0].qty == 10
+    ex.place(req("b2", "TCS", "BUY", "MIS", "MARKET", 5), secs(nxt, 1))
+    ex.on_tick(PriceTick("TCS", 3920.0, secs(nxt, 2)))
+    ex.on_time(ist("2026-12-10 09:00"))
+    assert not ex.state.positions
+    assert {DAY, NEXT} <= ex.state.closed_days
+
+
+def test_unknown_wallet_raises_before_closing_earlier_day(setup, req):
+    ex, w = setup()
+    with pytest.raises(ValueError):
+        ex.place(req("x", "TCS", "BUY", "MIS", "MARKET", 1, wallet="nope"), ist(f"{NEXT} 09:16"))
+    assert ex.state.closed_days == set()
+    assert ex.state.positions[(w, "TCS")].qty == 10
+    ch = ex.on_time(ist(f"{NEXT} 09:20"))
+    assert len(ch.trades) == 1 and len(ch.fills) == 1
+    assert DAY in ex.state.closed_days and (w, "TCS") not in ex.state.positions
+
+
+def test_lot_requires_at():
+    with pytest.raises(TypeError):
+        Lot(1, 100.0, 1.0)
+
+
+def test_place_and_tick_on_closed_date_are_rejected(setup, req):
+    ex, w = setup(mis_qty=0)
+    ex.on_time(CLOSE)
+    late = secs(CLOSE, 60)
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), late).orders[0]
+    assert o.status == Status.REJECTED and o.reject_reason == "Market closed"
+    last = ex.state.last_ticks["TCS"]
+    assert ex.on_tick(PriceTick("TCS", 3700.0, secs(late, 1))) == Changes()
+    assert ex.state.last_ticks["TCS"] == last
+
+
+def test_modify_on_closed_date_returns_market_closed(setup, req):
+    ex, w = setup(mis_qty=0)
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), T0).orders[0]
+    ex.state.closed_days.add(DAY)  # e.g. a restored state
+    assert ex.modify(o.id, "u1", secs(T0, 5), limit_price=3790.0) == Changes(
+        notes=["Market closed"])
+    assert ex.state.orders[o.id].limit_price == 3800.0
+
+
+def test_close_safety_net_sells_when_squareoff_fill_blocked(setup):
+    ex, w = setup()
+    ex.on_time(SQ)
+    [o] = squareoff_orders(ex)
+    o.qty = 99  # more than held: _fill_sell refuses it
+    ch = ex.on_time(CLOSE)
+    assert ex.state.orders[o.id].status == Status.CANCELLED
+    assert (w, "TCS") not in ex.state.positions
+    assert [t.qty for t in ch.trades] == [10] and NOTE in ch.notes

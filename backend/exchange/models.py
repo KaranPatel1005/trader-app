@@ -97,7 +97,7 @@ class Lot:
     qty: int
     price: float
     charges: float  # remaining buy-leg charges for this lot
-    at: datetime | None = None  # when the buy filled
+    at: datetime  # when the buy filled (required: dates the lot for the square-off)
 
 
 @dataclass
