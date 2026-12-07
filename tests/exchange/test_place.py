@@ -331,7 +331,7 @@ def test_invalid_enum_rejected_on_place(setup, field, bad):
 
 def test_rejected_order_with_bad_symbol_stores_none(setup, req):
     ex, _ = setup()
-    r = OrderRequest("u1", "w1", "c1", float("nan"), Side.BUY, Product.MIS, OrderType.MARKET, 1)
+    r = OrderRequest("u1", "w1", "c1", "ZZZ", Side.BUY, Product.MIS, OrderType.MARKET, 1)
     o = ex.place(r, ist("2026-12-08 10:00")).orders[0]
     assert o.status == Status.REJECTED
     assert o.symbol is None

@@ -73,6 +73,9 @@ class Order:
     blocked_cash: float = 0.0
     reject_reason: str | None = None
     square_off: bool = False
+    # Placement sequence number from ExchangeState.order_seq: breaks placed_at ties, so no
+    # walk over orders depends on dict order.
+    seq: int = 0
 
 
 @dataclass
@@ -165,6 +168,8 @@ class ExchangeState:
     closed_days: set[str]
     # The latest call date seen (ISO date). Public calls stamped before it are refused.
     latest_day: str | None = None
+    # The seq the next order gets (greater than every order's seq).
+    order_seq: int = 0
 
     @classmethod
     def empty(cls) -> ExchangeState:
@@ -213,3 +218,9 @@ class ExchangeConfig:
     stale_seconds: int = 60
     intraday: Rates = INTRADAY
     delivery: Rates = DELIVERY
+
+    def __post_init__(self):
+        for symbol in self.universe:
+            if not isinstance(symbol, str) or not symbol or "|" in symbol:
+                raise ValueError(f"universe symbols must be non-empty strings without '|': "
+                                 f"{symbol!r}")

@@ -72,6 +72,7 @@ SCRIPT_D = {
     sec("10:30"): [order(4, "u2", "TCS", "SELL", "MIS", "MARKET", 5)],
     sec("11:00"): [order(3, "u1", "TCS", "BUY", "CNC", "MARKET", 3)],  # CNC held overnight
     sec("11:20"): [order(6, "u2", "INFY", "BUY", "CNC", "SL", 4, limit=1505.0, trigger=1504.0)],
+    # Rests until 12:00:00, so with_gap() (offline 12:00-13:00) fills it from a candle.
     sec("11:59"): [order(5, "u2", "HAL", "BUY", "CNC", "LIMIT", 2, limit=4195.10)],
     sec("14:00"): [order(3, "u3", "INFY", "BUY", "MIS", "MARKET", 15)],  # left for square-off
 }
@@ -184,7 +185,12 @@ def test_script_exercises_every_case():
     assert placed["u3-2"].status == Status.FILLED and placed["u3-2"].triggered is False
     assert placed["u3-2"].type == OrderType.SLM
     assert placed["u2-6"].status == Status.FILLED and placed["u2-6"].triggered is True
-    assert placed["u2-5"].status == Status.FILLED  # near the low; with_gap() fills it offline
+    assert placed["u2-5"].status == Status.FILLED
+    # The limit, stop and stop-limit orders rested first: none filled on its first tick.
+    fill_at = {f.order_id: f.at for f in log.fills.values()}
+    for cid in ("u2-1", "u2-5", "u3-2", "u2-6"):
+        o = placed[cid]
+        assert fill_at[o.id] > o.placed_at + dt.timedelta(seconds=2), cid
     squareoffs = [o for o in st.orders.values() if o.square_off]
     assert [(o.wallet_id, o.symbol, o.status) for o in squareoffs] == [
         ("w3", "INFY", Status.FILLED)]
@@ -231,15 +237,17 @@ def test_no_mis_left_after_close():
 
 # ---- save / restore -------------------------------------------------------------------
 
-def test_state_to_dict_is_json_safe_and_sorted():
+def test_state_to_dict_is_json_safe_and_keeps_insertion_order():
     ex, _ = recorded()
-    d = state_to_dict(ex.state)
-    text = json.dumps(d, allow_nan=False)
-    assert json.dumps(json.loads(text), sort_keys=True) == json.dumps(d)  # keys already sorted
+    st = ex.state
+    d = state_to_dict(st)
+    json.dumps(d, allow_nan=False)
+    assert [o["id"] for o in d["orders"]] == list(st.orders)
+    assert [(h["wallet_id"], h["symbol"]) for h in d["holdings"]] == list(st.holdings)
+    assert [w["id"] for w in d["wallets"]] == list(st.wallets)
     assert d["closed_days"] == sorted(d["closed_days"])
-    assert "w1|TCS" in d["holdings"]
-    lot = d["holdings"]["w1|TCS"]["lots"][0]
-    assert lot["at"].endswith("+05:30")
+    assert d["holdings"][0]["lots"][0]["at"].endswith("+05:30")
+    assert list(state_from_dict(d).orders) == list(st.orders)
 
 
 def test_state_round_trip():
@@ -335,22 +343,22 @@ def test_state_from_dict_rejects_bad_input():
         state_from_dict(extra)
 
     nan_cash = json.loads(json.dumps(good))
-    nan_cash["wallets"]["w1"]["cash"] = float("nan")
+    nan_cash["wallets"][0]["cash"] = float("nan")
     with pytest.raises(ValueError):
         state_from_dict(nan_cash)
 
     nested_missing = json.loads(json.dumps(good))
-    del nested_missing["holdings"]["w1|TCS"]["lots"][0]["at"]
+    del nested_missing["holdings"][0]["lots"][0]["at"]
     with pytest.raises(ValueError):
         state_from_dict(nested_missing)
 
     wrong_type = json.loads(json.dumps(good))
-    wrong_type["orders"]["o1"]["qty"] = "10"
+    wrong_type["orders"][0]["qty"] = "10"
     with pytest.raises(ValueError):
         state_from_dict(wrong_type)
 
     naive = json.loads(json.dumps(good))
-    naive["last_ticks"]["TCS"]["at"] = "2026-12-08T15:30:00"
+    naive["last_ticks"][0]["at"] = "2026-12-08T15:30:00"
     with pytest.raises(ValueError):
         state_from_dict(naive)
 

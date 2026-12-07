@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING
 
 from engine.nsecore import IST
 
-from backend.exchange.exchange import _valid_number
+from backend.exchange.exchange import _order_key, _valid_number
 from backend.exchange.models import Changes, Order, OrderType, PriceTick, Product, Side, Status
 from backend.exchange.rules import buy_fill, sell_fill
 
@@ -146,12 +146,12 @@ def run(ex: Exchange, bars_by_symbol: dict, gap_start: datetime, gap_end: dateti
         orders = sorted((o for o in st.orders.values()
                          if o.status == Status.OPEN and o.symbol in slot
                          and o.placed_at.date() == day and o.placed_at <= t),
-                        key=lambda o: (_GROUP[o.type], o.placed_at))
+                        key=lambda o: (_GROUP[o.type], *_order_key(o)))
         for order in orders:
             if order.status == Status.OPEN:
                 o, h, l, _ = slot[order.symbol]
                 changes = changes.merge(_check_order(ex, order, t, o, h, l))
-        for symbol, (_, _, _, c) in slot.items():
+        for symbol, (_, _, _, c) in sorted(slot.items()):
             last = st.last_ticks.get(symbol)
             if last is None or last.at < t + _MINUTE:
                 st.last_ticks[symbol] = PriceTick(symbol, c, t + _MINUTE)
@@ -231,11 +231,13 @@ def _square_off(ex: Exchange, symbol: str, d: date, at: datetime,
                 and ours(order.placed_at.date())):
             changes = changes.merge(ex._cancel_at_fill(order, st.wallets[order.wallet_id], at,
                                                        "MIS square-off"))
-    existing = [o for o in st.orders.values()
-                if o.square_off and o.symbol == symbol
-                and o.status in (Status.OPEN, Status.FILLED)
-                and o.client_order_id == ex._squareoff_id(d.isoformat(), symbol, o.wallet_id)]
-    for (wallet_id, held_symbol), pos in list(st.positions.items()):
+    existing = sorted((o for o in st.orders.values()
+                       if o.square_off and o.symbol == symbol
+                       and o.status in (Status.OPEN, Status.FILLED)
+                       and o.client_order_id == ex._squareoff_id(d.isoformat(), symbol,
+                                                                 o.wallet_id)),
+                      key=_order_key)
+    for (wallet_id, held_symbol), pos in sorted(st.positions.items()):
         qty = sum(lot.qty for lot in pos.lots if ours(lot.at.date()))
         if (held_symbol == symbol and qty > 0
                 and not any(o.wallet_id == wallet_id for o in existing)):

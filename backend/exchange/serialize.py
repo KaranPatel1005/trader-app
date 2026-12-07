@@ -1,29 +1,34 @@
 """Save and restore the exchange state as JSON-safe dicts (Plan 2 restarts the engine from them).
 
-state_to_dict covers every ExchangeState field and every nested field. Sets become sorted
-lists and every dict has sorted keys; datetimes become ISO strings with their offset; enums
-become their values; (wallet, symbol) keys become "wallet|symbol". The output passes
-json.dumps(allow_nan=False).
+state_to_dict covers every ExchangeState field and every nested field. The state's maps
+(wallets, orders, positions, holdings, last_ticks) become lists of records in the dict's
+insertion order, so a restored state iterates exactly like the saved one; sets become sorted
+lists; record keys are sorted; datetimes become ISO strings with their offset; enums become
+their values. The output passes json.dumps(allow_nan=False). It raises ValueError for a value
+it cannot represent: a wrong type, a negative or non-finite amount, a naive datetime, a map key
+that does not match its record, or a wallet id or symbol containing "|".
 
-state_from_dict checks the whole input and raises ValueError for a missing or unknown key, a
-wrong type, a non-finite number, a naive datetime or a key that does not match its object. It
-builds new objects and returns only when everything checked, so it never returns a half state.
-Datetimes come back IST-aware.
+state_from_dict checks the shape (missing or unknown keys, types, finite non-negative money,
+bounded ints, offset-carrying datetimes) and then the meaning (see _check_state), and raises
+ValueError on any failure. It builds new objects and returns only when everything checked, so
+it never returns a half state. Datetimes come back IST-aware.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import fields
-from datetime import datetime
+from datetime import date, datetime
 
 from engine.nsecore import IST
 
+from backend.exchange.exchange import MAX_QTY
 from backend.exchange.models import (
     ExchangeState, Holding, Lot, Order, OrderType, Position, PriceTick, Product, Side, Status,
     Wallet,
 )
 
 _SEP = "|"
+_MAX_INT = 2 ** 53  # the largest integer every JSON reader keeps exactly
 
 
 def _fail(where: str, what: str):
@@ -41,15 +46,22 @@ def _str_enc(v, where):
 def _int_enc(v, where):
     if isinstance(v, bool) or not isinstance(v, int):
         _fail(where, f"expected an integer, got {type(v).__name__}")
+    if abs(v) > _MAX_INT:
+        _fail(where, "integer out of range")
     return v
 
 
-def _float_enc(v, where):
+def _money_enc(v, where):
+    """Every amount and price in the state: a finite number >= 0, stored as float."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         _fail(where, f"expected a number, got {type(v).__name__}")
-    if not math.isfinite(v):
-        _fail(where, "expected a finite number")
-    return float(v)
+    try:
+        v = float(v)
+    except OverflowError:
+        _fail(where, "number out of range")
+    if not math.isfinite(v) or v < 0:
+        _fail(where, "expected a finite number >= 0")
+    return v
 
 
 def _bool_enc(v, where):
@@ -78,7 +90,7 @@ def _dt_dec(v, where):
 
 STR = (_str_enc, _str_enc)
 INT = (_int_enc, _int_enc)
-FLOAT = (_float_enc, _float_enc)
+MONEY = (_money_enc, _money_enc)
 BOOL = (_bool_enc, _bool_enc)
 DT = (_dt_enc, _dt_dec)
 
@@ -150,107 +162,177 @@ def _record(cls, schema: dict):
 
 
 OPT_STR = _optional(STR)
-OPT_FLOAT = _optional(FLOAT)
+OPT_MONEY = _optional(MONEY)
 
-LOT = _record(Lot, {"qty": INT, "price": FLOAT, "charges": FLOAT, "at": DT})
+LOT = _record(Lot, {"qty": INT, "price": MONEY, "charges": MONEY, "at": DT})
 _HELD = {"wallet_id": STR, "user_id": STR, "symbol": STR, "lots": _list(LOT)}
 POSITION = _record(Position, _HELD)
 HOLDING = _record(Holding, _HELD)
-WALLET = _record(Wallet, {"id": STR, "user_id": STR, "start_amount": FLOAT, "cash": FLOAT,
-                          "blocked_cash": FLOAT})
-TICK = _record(PriceTick, {"symbol": STR, "ltp": FLOAT, "at": DT})
+WALLET = _record(Wallet, {"id": STR, "user_id": STR, "start_amount": MONEY, "cash": MONEY,
+                          "blocked_cash": MONEY})
+TICK = _record(PriceTick, {"symbol": STR, "ltp": MONEY, "at": DT})
 ORDER = _record(Order, {
     "id": STR, "user_id": STR, "wallet_id": STR, "client_order_id": STR,
     "symbol": OPT_STR,  # None on an order rejected for an unknown symbol
     "side": _optional(_enum(Side)), "product": _optional(_enum(Product)),
     "type": _optional(_enum(OrderType)),  # None on an order rejected "Invalid order"
-    "qty": INT, "limit_price": OPT_FLOAT, "trigger_price": OPT_FLOAT,
+    "qty": INT, "limit_price": OPT_MONEY, "trigger_price": OPT_MONEY,
     "status": _enum(Status), "placed_at": DT, "updated_at": DT, "triggered": BOOL,
-    "blocked_cash": FLOAT, "reject_reason": OPT_STR, "square_off": BOOL,
+    "blocked_cash": MONEY, "reject_reason": OPT_STR, "square_off": BOOL, "seq": INT,
 })
 
 
-# ---- maps and sets -----------------------------------------------------------------------
+# ---- maps as lists, sets, days -------------------------------------------------------------
 
-def _pair_key(key, where) -> str:
-    if not (isinstance(key, tuple) and len(key) == 2):
-        _fail(where, f"expected a (wallet, symbol) key, got {key!r}")
-    for part in key:
-        _str_enc(part, where)
-        if _SEP in part:
-            _fail(where, f"wallet id or symbol contains {_SEP!r}: {part!r}")
-    return _SEP.join(key)
+def _key_part(v, where) -> str:
+    """A wallet id or symbol: a non-empty string without "|"."""
+    if not isinstance(v, str) or not v or _SEP in v:
+        _fail(where, f"expected a non-empty string without {_SEP!r}, got {v!r}")
+    return v
 
 
-def _map_enc(kind, key_enc=_str_enc):
-    def enc(v, where):
+def _wallet_key(w, where):
+    return _key_part(w.id, f"{where}.id")
+
+
+def _order_id(o, where):
+    return o.id
+
+
+def _held_key(p, where):
+    return (_key_part(p.wallet_id, f"{where}.wallet_id"), _key_part(p.symbol, f"{where}.symbol"))
+
+
+def _tick_key(t, where):
+    return _key_part(t.symbol, f"{where}.symbol")
+
+
+def _table(kind, key):
+    """A dict whose values carry their own key, as a list of records in insertion order."""
+    enc, dec = kind
+
+    def enc_table(v, where):
         if not isinstance(v, dict):
             _fail(where, "expected a dict")
-        out = {key_enc(k, where): kind[0](x, f"{where}[{k!r}]") for k, x in v.items()}
-        return {k: out[k] for k in sorted(out)}
-    return enc
+        out = []
+        for k, x in v.items():
+            at = f"{where}[{k!r}]"
+            record = enc(x, at)
+            if key(x, at) != k:
+                _fail(at, "key does not match its record")
+            out.append(record)
+        return out
+
+    def dec_table(v, where):
+        if not isinstance(v, list):
+            _fail(where, "expected a list")
+        out = {}
+        for i, x in enumerate(v):
+            at = f"{where}[{i}]"
+            obj = dec(x, at)
+            k = key(obj, at)
+            if k in out:
+                _fail(at, f"duplicate key {k!r}")
+            out[k] = obj
+        return out
+    return enc_table, dec_table
 
 
-def _map_dec(kind, where_key, v, where, pair=False):
-    """Decode a map whose values carry their own key (`where_key(obj)`)."""
-    if not isinstance(v, dict):
-        _fail(where, "expected an object")
-    out = {}
-    for k, x in v.items():
-        obj = kind[1](x, f"{where}[{k!r}]")
-        key = where_key(obj)
-        if (_SEP.join(key) if pair else key) != k:
-            _fail(where, f"key {k!r} does not match its entry")
-        out[key] = obj
-    return out
+def _iso_day(v, where) -> str:
+    if not isinstance(v, str):
+        _fail(where, "expected an ISO date string")
+    try:
+        ok = date.fromisoformat(v).isoformat() == v
+    except ValueError:
+        ok = False
+    if not ok:
+        _fail(where, f"not an ISO date (YYYY-MM-DD): {v!r}")
+    return v
 
 
 def _days_enc(v, where):
     if not isinstance(v, (set, frozenset)):
         _fail(where, "expected a set")
-    return sorted(_str_enc(x, where) for x in v)
+    return sorted(_iso_day(x, where) for x in v)
 
 
 def _days_dec(v, where):
-    return set(_list(STR)[1](v, where))
+    return set(_list((_iso_day, _iso_day))[1](v, where))
 
 
-def _pos_key(p):
-    return (p.wallet_id, p.symbol)
-
-
+_DAY = _optional((_iso_day, _iso_day))
+_DAYS = (_days_enc, _days_dec)
+_STATE = {
+    "wallets": _table(WALLET, _wallet_key),
+    "orders": _table(ORDER, _order_id),
+    "positions": _table(POSITION, _held_key),
+    "holdings": _table(HOLDING, _held_key),
+    "last_ticks": _table(TICK, _tick_key),
+    "squared_off_days": _DAYS,
+    "closed_days": _DAYS,
+    "latest_day": _DAY,
+    "order_seq": INT,
+}
 _STATE_FIELDS = {f.name for f in fields(ExchangeState)}
-_ENCODE = {
-    "wallets": _map_enc(WALLET),
-    "orders": _map_enc(ORDER),
-    "positions": _map_enc(POSITION, _pair_key),
-    "holdings": _map_enc(HOLDING, _pair_key),
-    "last_ticks": _map_enc(TICK),
-    "squared_off_days": _days_enc,
-    "closed_days": _days_enc,
-    "latest_day": OPT_STR[0],
-}
-_DECODE = {
-    "wallets": lambda v, w: _map_dec(WALLET, lambda o: o.id, v, w),
-    "orders": lambda v, w: _map_dec(ORDER, lambda o: o.id, v, w),
-    "positions": lambda v, w: _map_dec(POSITION, _pos_key, v, w, pair=True),
-    "holdings": lambda v, w: _map_dec(HOLDING, _pos_key, v, w, pair=True),
-    "last_ticks": lambda v, w: _map_dec(TICK, lambda o: o.symbol, v, w),
-    "squared_off_days": _days_dec,
-    "closed_days": _days_dec,
-    "latest_day": OPT_STR[1],
-}
-if set(_ENCODE) != _STATE_FIELDS or set(_DECODE) != _STATE_FIELDS:
+if set(_STATE) != _STATE_FIELDS:
     raise TypeError("serialize does not cover every ExchangeState field")
 
 
+# ---- meaning ------------------------------------------------------------------------------
+
+def _check_state(st: ExchangeState) -> None:
+    """Raise ValueError unless the decoded state is one the engine could have built."""
+    def owner(obj, where, same_user=True):
+        wallet = st.wallets.get(obj.wallet_id)
+        if wallet is None:
+            _fail(where, f"unknown wallet {obj.wallet_id!r}")
+        if same_user and wallet.user_id != obj.user_id:
+            _fail(where, f"user {obj.user_id!r} does not own wallet {obj.wallet_id!r}")
+
+    open_buys: dict[str, float] = {}
+    seqs: set[int] = set()
+    for oid, o in st.orders.items():
+        where = f"orders[{oid!r}]"
+        # place() stores a request for someone else's wallet, rejected "Not your wallet".
+        owner(o, where, same_user=o.status != Status.REJECTED)
+        if o.status != Status.REJECTED and None in (o.symbol, o.side, o.product, o.type):
+            _fail(where, "only a rejected order may lack a symbol, side, product or type")
+        if not (0 if o.status == Status.REJECTED else 1) <= o.qty <= MAX_QTY:
+            _fail(where, f"qty out of range: {o.qty}")
+        if o.status != Status.OPEN and o.blocked_cash != 0:
+            _fail(where, f"a {o.status.value} order must not block cash")
+        if o.status == Status.OPEN and o.side == Side.BUY:
+            open_buys[o.wallet_id] = open_buys.get(o.wallet_id, 0.0) + o.blocked_cash
+        if not 0 <= o.seq < st.order_seq:
+            _fail(where, f"seq {o.seq} not in 0..order_seq-1 ({st.order_seq})")
+        if o.seq in seqs:
+            _fail(where, f"duplicate seq {o.seq}")
+        seqs.add(o.seq)
+    for wid, w in st.wallets.items():
+        if abs(w.blocked_cash - open_buys.get(wid, 0.0)) > 0.01:
+            _fail(f"wallets[{wid!r}]", f"blocked_cash {w.blocked_cash} != open buy orders' "
+                                       f"{round(open_buys.get(wid, 0.0), 2)}")
+    for name in ("positions", "holdings"):
+        for k, held in getattr(st, name).items():
+            where = f"{name}[{k!r}]"
+            owner(held, where)
+            if not held.lots:
+                _fail(where, "no lots")
+            for i, lot in enumerate(held.lots):
+                if not 1 <= lot.qty <= MAX_QTY:
+                    _fail(f"{where}.lots[{i}]", f"qty out of range: {lot.qty}")
+
+
+# ---- public -------------------------------------------------------------------------------
+
 def state_to_dict(state: ExchangeState) -> dict:
-    """The whole state as a JSON-safe dict. Raises ValueError for a value it cannot represent
-    (e.g. a wallet id or symbol containing "|", a non-finite number, a naive datetime)."""
-    return {name: _ENCODE[name](getattr(state, name), name) for name in sorted(_ENCODE)}
+    """The whole state as a JSON-safe dict (see the module docstring)."""
+    return {name: _STATE[name][0](getattr(state, name), name) for name in sorted(_STATE)}
 
 
 def state_from_dict(d: dict) -> ExchangeState:
     """The state saved by state_to_dict. Raises ValueError for any invalid input."""
     _keys(d, _STATE_FIELDS, "state")
-    return ExchangeState(**{name: _DECODE[name](d[name], name) for name in _DECODE})
+    state = ExchangeState(**{name: _STATE[name][1](d[name], name) for name in _STATE})
+    _check_state(state)
+    return state

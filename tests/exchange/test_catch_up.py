@@ -295,6 +295,7 @@ def test_date_high_water_mark_refuses_earlier_dates(setup, req, config, clock, i
     assert ex.on_tick(PriceTick("INFY", 1400.0, early)) == Changes()
     assert ex.on_time(ist(f"{DAY} 15:30")) == Changes()  # never sells the NEXT lot
     del ex.state.orders[rejected.id]
+    ex.state.order_seq -= 1  # the rejected order took a seq too
     assert ex.state == before
     # the mark lives in the state, so a restored exchange refuses too
     ex2 = Exchange(config, clock, ids, state=copy.deepcopy(ex.state))
@@ -346,7 +347,7 @@ def test_unhashable_ids_never_raise_type_error(setup, req):
     before = copy.deepcopy(ex.state)
     assert ex.cancel(["x"], "u1", nxt) == Changes(notes=["Order not found"])
     assert ex.modify({"x": 1}, "u1", nxt, qty=2) == Changes(notes=["Order not found"])
-    with pytest.raises(ValueError, match="Unknown wallet"):
+    with pytest.raises(ValueError, match="wallet_id must be a non-empty string"):
         ex.place(req("x", "TCS", "BUY", "MIS", "MARKET", 1, wallet=["w1"]), nxt)
     assert ex.state == before  # the earlier day was not closed by a refused call
 

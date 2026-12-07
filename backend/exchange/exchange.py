@@ -51,6 +51,23 @@ def _member(enum, value):
         return None
 
 
+def _valid_id(x) -> bool:
+    """A non-empty str without "|" (the save format joins wallet and symbol with it) that
+    encodes as UTF-8."""
+    if not isinstance(x, str) or not x or "|" in x:
+        return False
+    try:
+        x.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _order_key(o) -> tuple:
+    """Orders oldest first; seq breaks placed_at ties (never dict order)."""
+    return (o.placed_at, o.seq)
+
+
 def _valid_number(p) -> bool:
     """A real, finite int/float no larger than MAX_PRICE in magnitude (never raises)."""
     if isinstance(p, bool) or not isinstance(p, (int, float)):
@@ -84,6 +101,8 @@ class Exchange:
 
     def open_wallet(self, user_id: str, amount: float, now: datetime) -> Changes:
         now = self._require_aware(now)
+        if not _valid_id(user_id):
+            raise ValueError("user_id must be a non-empty string without '|'")
         if isinstance(amount, bool) or not isinstance(amount, (int, float)):
             raise ValueError("amount must be a number")
         try:
@@ -225,7 +244,13 @@ class Exchange:
             self._state.latest_day = day
 
     def place(self, req: OrderRequest, now: datetime) -> Changes:
+        """Raises ValueError, before anything is stored, for a naive `now`, an unknown wallet
+        or a user_id / wallet_id / client_order_id / symbol that is not a non-empty string
+        without '|' (a malformed request is a caller bug, not a reject)."""
         now = self._require_aware(now)
+        for name in ("user_id", "wallet_id", "client_order_id", "symbol"):
+            if not _valid_id(getattr(req, name)):
+                raise ValueError(f"{name} must be a non-empty string without '|'")
         if not _hashable(req.wallet_id) or req.wallet_id not in self._state.wallets:
             raise ValueError(f"Unknown wallet {req.wallet_id}")
         if self._before_mark(now):
@@ -243,9 +268,8 @@ class Exchange:
         order = Order(self._new_id("o"), req.user_id, req.wallet_id, req.client_order_id,
                       req.symbol, _member(Side, req.side), _member(Product, req.product),
                       _member(OrderType, req.type), req.qty, req.limit_price,
-                      req.trigger_price, Status.OPEN, now, now)
-        if (isinstance(req.client_order_id, str)
-                and req.client_order_id.startswith("squareoff-")):
+                      req.trigger_price, Status.OPEN, now, now, seq=self._next_seq())
+        if req.client_order_id.startswith("squareoff-"):
             reason, blocked, limit, trigger = "Invalid order", 0.0, None, None  # system-only ids
         elif st.wallets[req.wallet_id].user_id != req.user_id:
             reason, blocked, limit, trigger = "Not your wallet", 0.0, None, None
@@ -273,6 +297,11 @@ class Exchange:
             order.blocked_cash = blocked
             wallet.blocked_cash = round(wallet.blocked_cash + blocked, 2)
         return Changes(orders=[order], wallets=[wallet])
+
+    def _next_seq(self) -> int:
+        seq = self._state.order_seq
+        self._state.order_seq = seq + 1
+        return seq
 
     def _day_closed(self, now: datetime) -> bool:
         return now.date().isoformat() in self._state.closed_days
@@ -395,7 +424,7 @@ class Exchange:
             return changes
         open_orders = sorted((o for o in st.orders.values()
                               if o.status == Status.OPEN and o.symbol == tick.symbol),
-                             key=lambda o: o.placed_at)
+                             key=_order_key)
         for order in open_orders:
             changes = changes.merge(self._check_order(order, tick))
         return changes
@@ -567,7 +596,7 @@ class Exchange:
             return changes
         day = d.isoformat()
         if now >= clock.squareoff_at(d) and day not in st.squared_off_days:
-            changes = changes.merge(self._square_off(now, d, list(st.positions)))
+            changes = changes.merge(self._square_off(now, d, sorted(st.positions)))
             st.squared_off_days.add(day)
         if now >= clock.close_at(d) and day not in st.closed_days:
             changes = changes.merge(self._close_day(now, d, same_day_price=False))
@@ -609,7 +638,7 @@ class Exchange:
 
     def _open_orders(self) -> list[Order]:
         return sorted((o for o in self._state.orders.values() if o.status == Status.OPEN),
-                      key=lambda o: o.placed_at)
+                      key=_order_key)
 
     @staticmethod
     def _squareoff_id(day: str, symbol: str, wallet_id: str) -> str:
@@ -622,7 +651,7 @@ class Exchange:
         order = Order(self._new_id("o"), st.wallets[wallet_id].user_id, wallet_id,
                       self._squareoff_id(d.isoformat(), symbol, wallet_id), symbol, Side.SELL,
                       Product.MIS, OrderType.MARKET, qty, None, None, Status.OPEN, now, now,
-                      blocked_cash=0.0, square_off=True)
+                      blocked_cash=0.0, square_off=True, seq=self._next_seq())
         st.orders[order.id] = order
         return order
 
@@ -681,7 +710,7 @@ class Exchange:
                 filled = filled or bool(ch.fills)
                 changes = changes.merge(ch)
         # Safety net: no MIS lot dated `d` or earlier survives the close.
-        for (wallet_id, symbol), pos in list(st.positions.items()):
+        for (wallet_id, symbol), pos in sorted(st.positions.items()):
             qty = sum(lot.qty for lot in pos.lots if lot.at.date() <= d)
             if qty <= 0:
                 continue
