@@ -693,3 +693,29 @@ def test_mid_minute_split_replays_the_cut_minute_once(setup, req):
             got += [(f.price, f.at) for f in ex.catch_up_many({"TCS": bars}, a, b).fills]
         fills.append(got)
     assert fills[0] == fills[1] == [(3890.0, ist(f"{DAY} 10:05"))]
+
+
+# ---- candles must start on a whole minute --------------------------------------------------
+
+def test_off_minute_candle_is_skipped_and_counted(config, clock, ids, req):
+    """probe_time P3: a 10:00:45 candle used to fill an order placed at 10:00:40 and push the
+    last tick to 10:01:45, so the real 10:01 candle was dropped."""
+    ex = Exchange(config, clock, ids)
+    ex.open_wallet("u1", 1_000_000, ist(f"{DAY} 09:00"))
+    ex.on_tick(PriceTick("TCS", 100.0, T0))
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "MARKET", 1), secs(T0, 40)).result
+    bars = [Bar(secs(T0, 45), 100, 100, 100, 100, 1),
+            Bar(secs(T0, 60), 101, 101, 101, 101, 1),
+            Bar(ist(f"{DAY} 10:02") + dt.timedelta(microseconds=1), 102, 102, 102, 102, 1)]
+    ch = ex.catch_up_many({"TCS": bars}, secs(T0, 30), ist(f"{DAY} 10:05"))
+    assert [(f.order_id, f.at, f.price) for f in ch.fills] == [
+        (o.id, secs(T0, 60), buy_fill(101.0, 0.05, 0.05))]
+    assert ch.notes == [NOTE, "Skipped 2 candles"]
+    assert ex.state.last_ticks["TCS"].at == ist(f"{DAY} 10:02")
+
+
+def test_off_minute_candle_outside_the_window_is_ignored_not_counted(setup):
+    ex, _ = setup()
+    late = Bar(ist(f"{DAY} 10:10") + dt.timedelta(seconds=5), 3900, 3900, 3900, 3900, 1)
+    ch = ex.catch_up("TCS", [late], GAP_START, ist(f"{DAY} 10:10"))
+    assert ch == Changes()

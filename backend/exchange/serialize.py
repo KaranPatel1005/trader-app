@@ -1,6 +1,7 @@
 """Save and restore the exchange state as JSON-safe dicts (Plan 2 restarts the engine from them).
 
-state_to_dict covers every ExchangeState field and every nested field. The state's maps
+state_to_dict covers every ExchangeState field and every nested field, plus a top-level
+"version" (FORMAT_VERSION) that state_from_dict requires. The state's maps
 (wallets, orders, positions, holdings, last_ticks) become lists of records in the dict's
 insertion order, so a restored state iterates exactly like the saved one; sets become sorted
 lists; record keys are sorted; datetimes become ISO strings with their offset; enums become
@@ -8,7 +9,8 @@ their values. The output passes json.dumps(allow_nan=False). It raises ValueErro
 it cannot represent: a wrong type, a negative or non-finite amount, a naive datetime, a map key
 that does not match its record, or a wallet id or symbol containing "|".
 
-state_from_dict checks the shape (missing or unknown keys, types, finite non-negative money,
+state_from_dict first checks "version" and runs any migration (_migrate), then checks the
+shape (missing or unknown keys, types, finite non-negative money,
 bounded ints, offset-carrying datetimes) and then the meaning (see _check_state), and raises
 ValueError on any failure. It builds new objects and returns only when everything checked, so
 it never returns a half state. Datetimes come back IST-aware.
@@ -361,15 +363,52 @@ def _check_state(st: ExchangeState) -> None:
                     _fail(f"{where}.lots[{i}]", f"qty out of range: {lot.qty}")
 
 
+# ---- version ------------------------------------------------------------------------------
+
+# The save format written by state_to_dict. Bump it whenever the dict's shape changes, and add
+# a step to _migrate that turns the previous version's dict into the new one.
+FORMAT_VERSION = 1
+_VERSION_KEY = "version"
+if _VERSION_KEY in _STATE:
+    raise TypeError(f"an ExchangeState field may not be called {_VERSION_KEY!r}")
+
+
+def _migrate(d: dict) -> dict:
+    """Bring a saved dict of any supported version up to FORMAT_VERSION; raise ValueError for
+    a missing or unknown version. Returns a dict without the version key.
+
+    Migration hook: when FORMAT_VERSION becomes 2, add
+        if version == 1:
+            d, version = _v1_to_v2(d), 2
+    before the final check (each step a pure dict -> dict function, oldest first)."""
+    if not isinstance(d, dict):
+        _fail("state", "expected an object")
+    if _VERSION_KEY not in d:
+        _fail("state", f"missing {_VERSION_KEY!r}")
+    version = d[_VERSION_KEY]
+    if isinstance(version, bool) or not isinstance(version, int):
+        _fail("state", f"{_VERSION_KEY} must be an integer, got {version!r}")
+    d = {k: v for k, v in d.items() if k != _VERSION_KEY}
+    # (migration steps go here, oldest first)
+    if version != FORMAT_VERSION:
+        _fail("state", f"unsupported save format version {version} "
+                       f"(this engine reads {FORMAT_VERSION})")
+    return d
+
+
 # ---- public -------------------------------------------------------------------------------
 
 def state_to_dict(state: ExchangeState) -> dict:
     """The whole state as a JSON-safe dict (see the module docstring)."""
-    return {name: _STATE[name][0](getattr(state, name), name) for name in sorted(_STATE)}
+    out = {name: _STATE[name][0](getattr(state, name), name) for name in sorted(_STATE)}
+    out[_VERSION_KEY] = FORMAT_VERSION
+    return dict(sorted(out.items()))
 
 
 def state_from_dict(d: dict) -> ExchangeState:
-    """The state saved by state_to_dict. Raises ValueError for any invalid input."""
+    """The state saved by state_to_dict. Raises ValueError for any invalid input, including a
+    missing or unsupported "version"."""
+    d = _migrate(d)
     _keys(d, _STATE_FIELDS, "state")
     state = ExchangeState(**{name: _STATE[name][1](d[name], name) for name in _STATE})
     _check_state(state)

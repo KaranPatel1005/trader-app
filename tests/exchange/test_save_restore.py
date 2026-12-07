@@ -305,6 +305,14 @@ TAMPER = {
     # seq
     "order_seq not above every seq": lambda d: d.__setitem__("order_seq", 2),
     "duplicate seq": _set("orders", "o3", "seq", 0),
+    # save format version
+    "version missing": lambda d: d.pop("version"),
+    "version 2 (newer engine)": lambda d: d.__setitem__("version", 2),
+    "version 0": lambda d: d.__setitem__("version", 0),
+    "version as a string": lambda d: d.__setitem__("version", "1"),
+    "version as a bool": lambda d: d.__setitem__("version", True),
+    "version as a float": lambda d: d.__setitem__("version", 1.0),
+    "version None": lambda d: d.__setitem__("version", None),
     # huge ints
     "huge int price": _set("last_ticks", "TCS", "ltp", 10 ** 400),
     "huge int qty": _set("orders", "o3", "qty", 10 ** 400),
@@ -445,3 +453,15 @@ def test_rejected_user_order_with_system_client_id_round_trips(config, clock, id
     o = ex.place(buy("u1", "w1", SO_ID, 1), t("10:00", 1)).result
     assert o.status == Status.REJECTED and o.square_off is False
     assert state_from_dict(state_to_dict(ex.state)) == ex.state
+
+
+def test_saved_state_carries_format_version_1(saved):
+    from backend.exchange.serialize import FORMAT_VERSION
+    assert FORMAT_VERSION == 1 and saved["version"] == 1
+    assert json.loads(json.dumps(saved))["version"] == 1
+
+
+def test_version_error_names_the_version(saved):
+    saved["version"] = 7
+    with pytest.raises(ValueError, match="unsupported save format version 7"):
+        state_from_dict(saved)

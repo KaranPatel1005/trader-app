@@ -70,7 +70,7 @@ def _minutes(ex: Exchange, bars_by_symbol: dict, gap_start: datetime,
     the minute holding gap_start and at or after the symbol's last known price (a minute holding the last live
     tick was partly seen), and end at or before gap_end (a minute still forming at gap_end
     is left to the live feed). So overlapping calls never replay the past. Skipped and
-    counted: candles outside the
+    counted: candles not on a whole minute (second or microsecond not 0), outside the
     session, with invalid or inconsistent prices, or repeating a minute already taken for
     that symbol (the first one wins).
     """
@@ -86,6 +86,9 @@ def _minutes(ex: Exchange, bars_by_symbol: dict, gap_start: datetime,
                     last is not None and t < last.at):
                 continue
             if t.date().isoformat() in st.closed_days:
+                continue
+            if t.second or t.microsecond:  # not a 1-minute candle: never its own "minute"
+                skipped += 1
                 continue
             ohlc = _prices(bar, tick) if clock.is_open(t) else None
             slot = minutes.setdefault(t, {})
