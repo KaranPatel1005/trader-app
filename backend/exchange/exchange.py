@@ -1,0 +1,187 @@
+"""The practice exchange: order placement, modify and cancel (fills arrive in later tasks)."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Callable
+
+from engine.calendar import SessionClock
+
+from backend.exchange.charges import leg_charges
+from backend.exchange.models import (
+    Changes, ExchangeConfig, ExchangeState, Order, OrderRequest, OrderType, Product, Side,
+    Status, Wallet,
+)
+from backend.exchange.rules import on_tick as price_on_tick
+
+_STOP_TYPES = (OrderType.SL, OrderType.SLM)
+
+
+class Exchange:
+    def __init__(self, config: ExchangeConfig, clock: SessionClock,
+                 new_id: Callable[[str], str], state: ExchangeState | None = None):
+        self._config = config
+        self._clock = clock
+        self._new_id = new_id
+        self._state = state if state is not None else ExchangeState.empty()
+
+    @property
+    def state(self) -> ExchangeState:
+        return self._state
+
+    def open_wallet(self, user_id: str, amount: float, now: datetime) -> Changes:
+        amount = round(amount, 2)
+        wallet = Wallet(self._new_id("w"), user_id, amount, amount, 0.0)
+        self._state.wallets[wallet.id] = wallet
+        return Changes(wallets=[wallet])
+
+    def is_stale(self, symbol: str, now: datetime) -> bool:
+        tick = self._state.last_ticks.get(symbol)
+        if tick is None:
+            return True
+        return (now - tick.at).total_seconds() > self._config.stale_seconds
+
+    # ---- validation -------------------------------------------------------------
+
+    def _validate(self, *, wallet_id: str, symbol: str, side: Side, product: Product,
+                  type: OrderType, qty, limit_price, trigger_price, now: datetime,
+                  exclude_order_id: str | None = None, entry_checks: bool = True
+                  ) -> tuple[str | None, float]:
+        """Return (reject reason or None, cash to block). The first failure wins.
+
+        entry_checks=False skips the calendar and MIS cutoff checks (modify re-runs
+        only checks 1, 3, 4, 6 and 8-11).
+        """
+        cfg, clock, st = self._config, self._clock, self._state
+        if not isinstance(qty, int) or isinstance(qty, bool) or qty < 1:
+            return "Quantity must be a whole number of at least 1", 0.0
+        if symbol not in cfg.universe:
+            return "Symbol not in the playground list", 0.0
+        if type in (OrderType.LIMIT, OrderType.SL) and limit_price is None:
+            return "Limit price is required", 0.0
+        if type in _STOP_TYPES and trigger_price is None:
+            return "Trigger price is required", 0.0
+        for p in (limit_price, trigger_price):
+            if p is not None and not price_on_tick(p, cfg.tick):
+                return "Price must be a multiple of ₹0.05", 0.0
+        if entry_checks and not clock.calendar_loaded(now.date()):
+            return f"Trading calendar for {now.year} is not loaded", 0.0
+        if not clock.is_open(now):
+            return "Market closed", 0.0
+        if entry_checks and product == Product.MIS:
+            if side == Side.BUY and not clock.mis_entries_allowed(now):
+                return "Intraday entries close at 15:00", 0.0
+            if side == Side.SELL and now >= clock.squareoff_at(now.date()):
+                return "Intraday positions are being squared off", 0.0
+        if self.is_stale(symbol, now):
+            return "Price not live right now", 0.0
+        ltp = st.last_ticks[symbol].ltp
+        if type in _STOP_TYPES:
+            if side == Side.SELL and not trigger_price < ltp:
+                return "Trigger price already crossed", 0.0
+            if side == Side.BUY and not trigger_price > ltp:
+                return "Trigger price already crossed", 0.0
+            if type == OrderType.SL:
+                if side == Side.SELL and limit_price > trigger_price:
+                    return "Limit must be on the far side of the trigger", 0.0
+                if side == Side.BUY and limit_price < trigger_price:
+                    return "Limit must be on the far side of the trigger", 0.0
+        wallet = st.wallets[wallet_id]
+        if side == Side.BUY:
+            buffer = 1 + cfg.market_buffer_pct / 100
+            if type in (OrderType.LIMIT, OrderType.SL):
+                price = limit_price
+            elif type == OrderType.SLM:
+                price = trigger_price * buffer
+            else:
+                price = ltp * buffer
+            rates = cfg.intraday if product == Product.MIS else cfg.delivery
+            blocked = round(qty * price + leg_charges(Side.BUY, qty, price, rates)["total"], 2)
+            available = wallet.free_cash
+            if exclude_order_id is not None:
+                available = round(available + st.orders[exclude_order_id].blocked_cash, 2)
+            if blocked > available:
+                return "Not enough free cash", 0.0
+            return None, blocked
+        book = st.positions if product == Product.MIS else st.holdings
+        held = book.get((wallet_id, symbol))
+        held_qty = held.qty if held else 0
+        pending = sum(o.qty for o in st.orders.values()
+                      if o.status == Status.OPEN and o.side == Side.SELL
+                      and o.wallet_id == wallet_id and o.symbol == symbol
+                      and o.product == product and o.id != exclude_order_id)
+        if qty > held_qty - pending:
+            return "Not enough shares to sell", 0.0
+        return None, 0.0
+
+    # ---- place / modify / cancel -------------------------------------------------
+
+    def place(self, req: OrderRequest, now: datetime) -> Changes:
+        st = self._state
+        for existing in st.orders.values():
+            if (existing.user_id == req.user_id
+                    and existing.client_order_id == req.client_order_id):
+                return Changes(orders=[existing], notes=["duplicate"])
+        if req.wallet_id not in st.wallets:
+            raise ValueError(f"Unknown wallet {req.wallet_id}")
+        order = Order(self._new_id("o"), req.user_id, req.wallet_id, req.client_order_id,
+                      req.symbol, req.side, req.product, req.type, req.qty, req.limit_price,
+                      req.trigger_price, Status.OPEN, now, now)
+        reason, blocked = self._validate(
+            wallet_id=req.wallet_id, symbol=req.symbol, side=req.side, product=req.product,
+            type=req.type, qty=req.qty, limit_price=req.limit_price,
+            trigger_price=req.trigger_price, now=now)
+        st.orders[order.id] = order
+        if reason is not None:
+            order.status = Status.REJECTED
+            order.reject_reason = reason
+            return Changes(orders=[order])
+        wallet = st.wallets[req.wallet_id]
+        if req.side == Side.BUY:
+            order.blocked_cash = blocked
+            wallet.blocked_cash = round(wallet.blocked_cash + blocked, 2)
+        return Changes(orders=[order], wallets=[wallet])
+
+    def _owned_open(self, order_id: str, user_id: str) -> tuple[Order | None, Changes | None]:
+        order = self._state.orders.get(order_id)
+        if order is None:
+            return None, Changes(notes=["Order not found"])
+        if order.user_id != user_id:
+            return None, Changes(notes=["Not your order"])
+        if order.status != Status.OPEN:
+            return None, Changes(notes=["Order is not open"])
+        return order, None
+
+    def cancel(self, order_id: str, user_id: str, now: datetime) -> Changes:
+        order, err = self._owned_open(order_id, user_id)
+        if err is not None:
+            return err
+        wallet = self._state.wallets[order.wallet_id]
+        wallet.blocked_cash = round(wallet.blocked_cash - order.blocked_cash, 2)
+        order.blocked_cash = 0.0
+        order.status = Status.CANCELLED
+        order.updated_at = now
+        return Changes(orders=[order], wallets=[wallet])
+
+    def modify(self, order_id: str, user_id: str, now: datetime, qty: int | None = None,
+               limit_price: float | None = None, trigger_price: float | None = None) -> Changes:
+        order, err = self._owned_open(order_id, user_id)
+        if err is not None:
+            return err
+        if order.type == OrderType.MARKET:
+            return Changes(notes=["Market orders cannot be modified"])
+        new_qty = order.qty if qty is None else qty
+        new_limit = order.limit_price if limit_price is None else limit_price
+        new_trigger = order.trigger_price if trigger_price is None else trigger_price
+        reason, blocked = self._validate(
+            wallet_id=order.wallet_id, symbol=order.symbol, side=order.side,
+            product=order.product, type=order.type, qty=new_qty, limit_price=new_limit,
+            trigger_price=new_trigger, now=now, exclude_order_id=order.id, entry_checks=False)
+        if reason is not None:
+            return Changes(notes=[reason])
+        wallet = self._state.wallets[order.wallet_id]
+        if order.side == Side.BUY:
+            wallet.blocked_cash = round(wallet.blocked_cash - order.blocked_cash + blocked, 2)
+            order.blocked_cash = blocked
+        order.qty, order.limit_price, order.trigger_price = new_qty, new_limit, new_trigger
+        order.updated_at = now
+        return Changes(orders=[order], wallets=[wallet])
