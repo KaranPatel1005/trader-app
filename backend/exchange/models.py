@@ -5,6 +5,8 @@ from dataclasses import dataclass, field, fields
 from datetime import datetime
 from enum import Enum
 
+from backend.exchange.charges import DELIVERY, INTRADAY, Rates
+
 
 class Side(str, Enum):
     BUY = "BUY"
@@ -206,4 +208,5 @@ class ExchangeConfig:
     slippage_pct: float = 0.05
     market_buffer_pct: float = 1.0
     stale_seconds: int = 60
-    # intraday / delivery Rates fields are added in Task 3
+    intraday: Rates = INTRADAY
+    delivery: Rates = DELIVERY
