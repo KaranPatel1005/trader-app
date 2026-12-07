@@ -271,11 +271,12 @@ def test_state_round_trip():
 
 
 def two_days(save_between: bool):
-    """Day D with an MIS position left and no on_time after 15:00, then day D+1."""
+    """Day D with an MIS position left: the engine stops at 15:00 (no tick or on_time after;
+    a tick from 15:10 would run the square-off itself), then day D+1."""
     ids = new_ids()
     ex, log = fresh(ids), Log()
     open_day(ex, DAY, log)
-    run(ex, DAY, SCRIPT_D, log, on_time_until=sec("15:00"))
+    run(ex, DAY, SCRIPT_D, log, stop=sec("15:00") + 1)
     assert any(lot.at.date() == DAY for pos in ex.state.positions.values() for lot in pos.lots)
     assert DAY.isoformat() not in ex.state.closed_days
     if save_between:

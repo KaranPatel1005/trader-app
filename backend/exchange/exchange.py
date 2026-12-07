@@ -84,6 +84,32 @@ def _valid_number(p) -> bool:
 
 
 class Exchange:
+    """The practice exchange: one in-memory ExchangeState, changed only through these calls.
+
+    Contract for the host (Plans 2-3; backend/exchange/README.md has the same rules):
+
+    - One writer. Hold one lock (or run on one task) around each call, and serialise the
+      Changes it returns before releasing it: the objects in a Changes are the engine's live
+      Order/Wallet/Position objects, which the next call changes.
+    - new_id(prefix) must return an id that is unique forever, across restarts (use UUIDs);
+      ids are not part of the saved state. Every id goes through _take_id, which raises
+      ValueError, before that entity is stored, for an invalid id (not a non-empty str
+      without "|") or one already in wallets/orders. A call that raises this way may already
+      have applied its earlier steps (e.g. the earlier-day close): discard this Exchange and
+      reload from the last save.
+    - Save model: write state_to_dict(exchange.state) in the same DB transaction as the
+      Changes of the call, so the snapshot and the rows never diverge. Restart with
+      Exchange(config, clock, new_id, state_from_dict(saved)).
+    - Startup order: run catch_up_many over the whole offline gap, with gap_end on a whole
+      minute, before any on_time, place, modify, cancel or on_tick. An earlier call would
+      close the missed day at the last live price and catch-up would then skip its candles.
+    - Growth: prune(before_day) drops finished orders of closed earlier days from the state.
+      Duplicate client_order_id detection then covers only the orders still in the state:
+      the host must enforce uniqueness of (user_id, client_order_id) itself (Plan 2: a
+      Postgres unique constraint).
+    - Answer a user from Changes.result; the lists may hold other users' entities.
+    """
+
     def __init__(self, config: ExchangeConfig, clock: SessionClock,
                  new_id: Callable[[str], str], state: ExchangeState | None = None):
         self._config = config
@@ -96,6 +122,19 @@ class Exchange:
     @property
     def state(self) -> ExchangeState:
         return self._state
+
+    def _take_id(self, prefix: str, table: dict | None = None) -> str:
+        """new_id(prefix), checked before anything is stored under it: a valid id (non-empty
+        str without "|") not already a key of `table` (wallets or orders; fills and trades are
+        not kept in the state, so only validity is checked for them). Raises ValueError."""
+        new = self._new_id(prefix)
+        if not _valid_id(new):
+            raise ValueError(f"new_id({prefix!r}) returned an invalid id {new!r}: ids must be "
+                             "non-empty strings without '|'")
+        if table is not None and new in table:
+            raise ValueError(f"new_id({prefix!r}) returned {new!r}, which is already in use: "
+                             "new_id must be unique forever (use UUIDs)")
+        return new
 
     @staticmethod
     def _require_aware(now: datetime) -> datetime:
@@ -117,7 +156,7 @@ class Exchange:
         if not ok:
             raise ValueError(f"amount must be between 0.01 and {MAX_WALLET}")
         amount = round(amount, 2)
-        wallet = Wallet(self._new_id("w"), user_id, amount, amount, 0.0)
+        wallet = Wallet(self._take_id("w", self._state.wallets), user_id, amount, amount, 0.0)
         self._state.wallets[wallet.id] = wallet
         return Changes(wallets=[wallet])
 
@@ -284,7 +323,8 @@ class Exchange:
             if (not existing.square_off and existing.user_id == req.user_id
                     and existing.client_order_id == req.client_order_id):
                 return Changes(orders=[existing], notes=["duplicate"], result=existing)
-        order = Order(self._new_id("o"), req.user_id, req.wallet_id, req.client_order_id,
+        order = Order(self._take_id("o", st.orders), req.user_id, req.wallet_id,
+                      req.client_order_id,
                       req.symbol, _member(Side, req.side), _member(Product, req.product),
                       _member(OrderType, req.type), req.qty, req.limit_price,
                       req.trigger_price, Status.OPEN, now, now, seq=self._next_seq())
@@ -420,7 +460,12 @@ class Exchange:
     # ---- live fills --------------------------------------------------------------
 
     def on_tick(self, tick: PriceTick) -> Changes:
-        """Store a live price and fill that symbol's OPEN orders, oldest first."""
+        """Store a live price and fill that symbol's OPEN orders, oldest first.
+
+        A tick in the session at or after the square-off time of a day not yet squared off
+        first runs that day's 15:10 step, as on_time would, so no MIS entry fills after 15:10
+        while the host's on_time timer has not fired yet.
+        """
         at = self._require_aware(tick.at)
         st, step = self._state, self._config.tick
         if not self._known_symbol(tick.symbol):
@@ -441,6 +486,7 @@ class Exchange:
         st.last_ticks[tick.symbol] = tick
         if not self._clock.is_open(at):
             return changes
+        changes = changes.merge(self._squareoff_step(at))
         open_orders = sorted((o for o in st.orders.values()
                               if o.status == Status.OPEN and o.symbol == tick.symbol),
                              key=_order_key)
@@ -493,11 +539,12 @@ class Exchange:
         order.reject_reason = reason
         return Changes(orders=[order], wallets=[wallet])
 
-    def _record_fill(self, order: Order, tick: PriceTick, price: float, charges: dict,
-                     source: str) -> Fill:
+    @staticmethod
+    def _record_fill(fill_id: str, order: Order, tick: PriceTick, price: float,
+                     charges: dict, source: str) -> Fill:
         order.status = Status.FILLED
         order.updated_at = tick.at
-        return Fill(self._new_id("f"), order.id, order.user_id, order.wallet_id, order.symbol,
+        return Fill(fill_id, order.id, order.user_id, order.wallet_id, order.symbol,
                     order.side, order.product, order.qty, price, tick.ltp, tick.at, source,
                     charges)
 
@@ -506,11 +553,13 @@ class Exchange:
         wallet = self._state.wallets[order.wallet_id]
         charges = leg_charges(Side.BUY, order.qty, price, self._rates(order.product))
         cost = round(order.qty * price + charges["total"], 2)
-        wallet.blocked_cash = round(wallet.blocked_cash - order.blocked_cash, 2)
-        order.blocked_cash = 0.0
-        if cost > wallet.free_cash:
+        released = round(wallet.blocked_cash - order.blocked_cash, 2)  # the order's cash freed
+        if cost > round(wallet.cash - released, 2):
             return self._cancel_at_fill(order, wallet, tick.at,
                                         "Not enough free cash at the fill price")
+        fill_id = self._take_id("f")  # before any change
+        wallet.blocked_cash = released
+        order.blocked_cash = 0.0
         wallet.cash = round(wallet.cash - cost, 2)
         book = self._book(order.product)
         key = (order.wallet_id, order.symbol)
@@ -519,7 +568,7 @@ class Exchange:
             cls = Position if order.product == Product.MIS else Holding
             held = book[key] = cls(order.wallet_id, order.user_id, order.symbol)
         held.lots.append(Lot(order.qty, price, charges["total"], tick.at))
-        fill = self._record_fill(order, tick, price, charges, source)
+        fill = self._record_fill(fill_id, order, tick, price, charges, source)
         return Changes(orders=[order], fills=[fill], wallets=[wallet],
                        **self._book_changes(order.product, held))
 
@@ -533,8 +582,16 @@ class Exchange:
             return self._cancel_at_fill(order, wallet, tick.at, "No shares left to sell")
         charges = leg_charges(Side.SELL, order.qty, price, self._rates(order.product))
         sell_total = charges["total"]
+        # Every id before any change: one fill, one trade per FIFO lot the sell touches.
+        fill_id, lots_touched, need = self._take_id("f"), 0, order.qty
+        while need > 0:
+            need -= held.lots[lots_touched].qty
+            lots_touched += 1
+        trade_ids = [self._take_id("t") for _ in range(lots_touched)]
+        if len(set(trade_ids)) != len(trade_ids):
+            raise ValueError(f"new_id('t') repeated an id within one fill: {trade_ids}")
         wallet.cash = round(wallet.cash + order.qty * price - sell_total, 2)
-        fill = self._record_fill(order, tick, price, charges, source)
+        fill = self._record_fill(fill_id, order, tick, price, charges, source)
         trades, sold = [], 0
         while sold < order.qty:
             lot = held.lots[0]
@@ -543,7 +600,8 @@ class Exchange:
             sell_c = _share(sell_total, sold, take, order.qty)
             sold += take
             gross = round(take * (price - lot.price), 2)
-            trades.append(Trade(self._new_id("t"), order.user_id, order.wallet_id, order.symbol,
+            trades.append(Trade(trade_ids[len(trades)], order.user_id, order.wallet_id,
+                                order.symbol,
                                 order.product, take, lot.price, price, buy_c, sell_c, gross,
                                 round(gross - buy_c - sell_c, 2), fill.id, tick.at))
             lot.charges = round(lot.charges - buy_c, 2)
@@ -614,13 +672,60 @@ class Exchange:
         if not clock.is_trading_day(d):
             return changes
         day = d.isoformat()
-        if now >= clock.squareoff_at(d) and day not in st.squared_off_days:
-            changes = changes.merge(self._square_off(now, d, sorted(st.positions)))
-            st.squared_off_days.add(day)
+        changes = changes.merge(self._squareoff_step(now))
         if now >= clock.close_at(d) and day not in st.closed_days:
             changes = changes.merge(self._close_day(now, d, same_day_price=False))
             st.closed_days.add(day)
         return changes
+
+    def _squareoff_step(self, now: datetime) -> Changes:
+        """Today's 15:10 step, once per trading day (state.squared_off_days): cancel OPEN user
+        MIS orders "MIS square-off" and queue a system SELL for each MIS position. The caller
+        has checked that `now`'s date is a trading day."""
+        st, d = self._state, now.date()
+        day = d.isoformat()
+        if now < self._clock.squareoff_at(d) or day in st.squared_off_days:
+            return Changes()
+        changes = self._square_off(now, d, sorted(st.positions))
+        st.squared_off_days.add(day)
+        return changes
+
+    # ---- growth --------------------------------------------------------------------
+
+    def prune(self, before_day: date) -> int:
+        """Remove finished orders of closed earlier days from the state; return how many.
+
+        An order goes when it is FILLED, CANCELLED or REJECTED and both its placed_at and
+        updated_at dates are before `before_day` and closed: in state.closed_days, or not a
+        trading day (a weekend or holiday order was rejected and nothing can touch it).
+        OPEN orders, orders of an open day and every other part of the state (wallets,
+        positions, holdings, ticks, day sets, latest_day, order_seq) are never touched, so
+        the state still loads (seqs stay unique and below order_seq). Nothing is returned to
+        persist: the host already saved those orders from earlier Changes; just save the new
+        snapshot.
+
+        Duplicate client_order_id detection (place returns the existing order) only sees
+        orders still in the state. After a prune it is the host's job: Plan 2 keeps a
+        unique constraint on (user_id, client_order_id) in Postgres and answers a retry of a
+        pruned id from the database. Raises ValueError if before_day is not a date.
+        """
+        if not isinstance(before_day, date) or isinstance(before_day, datetime):
+            raise ValueError("before_day must be a datetime.date")
+        st, clock, cutoff = self._state, self._clock, before_day.isoformat()
+
+        def closed(d: date) -> bool:
+            day = d.isoformat()
+            if day >= cutoff:
+                return False
+            return day in st.closed_days or (clock.calendar_loaded(d)
+                                             and not clock.is_trading_day(d))
+
+        gone = [oid for oid, o in st.orders.items()
+                if o.status in (Status.FILLED, Status.CANCELLED, Status.REJECTED)
+                and closed(o.placed_at.date()) and closed(o.updated_at.date())]
+        for oid in gone:
+            del st.orders[oid]
+        return len(gone)
 
     def _close_earlier_days(self, now: datetime) -> Changes:
         """Close earlier unclosed days; scanned at most once per calendar date of `now`."""
@@ -667,7 +772,7 @@ class Exchange:
                        qty: int) -> Order:
         """A system MIS MARKET SELL, built here (never through place())."""
         st = self._state
-        order = Order(self._new_id("o"), st.wallets[wallet_id].user_id, wallet_id,
+        order = Order(self._take_id("o", st.orders), st.wallets[wallet_id].user_id, wallet_id,
                       self._squareoff_id(d.isoformat(), symbol, wallet_id), symbol, Side.SELL,
                       Product.MIS, OrderType.MARKET, qty, None, None, Status.OPEN, now, now,
                       blocked_cash=0.0, square_off=True, seq=self._next_seq())

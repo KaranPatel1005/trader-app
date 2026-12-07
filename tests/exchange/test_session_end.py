@@ -491,3 +491,63 @@ def test_close_safety_net_sells_when_squareoff_fill_blocked(setup):
     assert ex.state.orders[o.id].status == Status.CANCELLED
     assert (w, "TCS") not in ex.state.positions
     assert [t.qty for t in ch.trades] == [10] and NOTE in ch.notes
+
+
+# ---- a tick at or after 15:10 runs the 15:10 step itself -----------------------------------
+
+def test_tick_after_1510_without_on_time_never_fills_an_mis_entry(setup, req):
+    """probe_time P2: an MIS BUY LIMIT placed 14:59:30 used to fill on a 15:12 tick."""
+    ex, w = setup(cash=1_000_000, mis_qty=0)
+    ex.on_tick(PriceTick("TCS", 100.0, ist(f"{DAY} 14:59")))
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=95.0),
+                 secs(ist(f"{DAY} 14:59"), 30)).result
+    ch = ex.on_tick(PriceTick("TCS", 95.0, ist(f"{DAY} 15:12")))
+    assert ch.fills == [] and ex.state.positions == {}
+    assert o.status == Status.CANCELLED and o.reject_reason == "MIS square-off"
+    assert o in ch.orders and ch.wallets[0].blocked_cash == 0
+    assert DAY in ex.state.squared_off_days
+
+
+def test_tick_at_1510_queues_squareoff_like_on_time(setup):
+    ex, w = setup()
+    ch = ex.on_tick(PriceTick("TCS", 3905.0, SQ))
+    [o] = squareoff_orders(ex)
+    assert o in ch.orders and o.placed_at == SQ and o.status == Status.OPEN
+    assert ch.fills == []  # never fills on the tick that queued it (same instant)
+    assert DAY in ex.state.squared_off_days
+    assert ex.on_time(secs(SQ, 1)).orders == []  # on_time finds the step done
+    ch = ex.on_tick(PriceTick("TCS", 3910.0, secs(SQ, 2)))
+    assert o.status == Status.FILLED and ch.fills[0].price == sell_fill(3910.0, 0.05, 0.05)
+    assert squareoff_orders(ex) == [o]
+
+
+def test_tick_at_1510_matches_on_time_then_tick(config, clock, req):
+    from backend.exchange.serialize import state_to_dict
+
+    def make():
+        n = {}
+
+        def new_id(p):
+            n[p] = n.get(p, 0) + 1
+            return f"{p}{n[p]}"
+        ex = Exchange(config, clock, new_id)
+        ex.open_wallet("u1", 100000, ist(f"{DAY} 09:00"))
+        ex.on_tick(PriceTick("TCS", 3900.0, T0))
+        ex.place(req("b1", "TCS", "BUY", "MIS", "MARKET", 10), T0)
+        ex.on_tick(PriceTick("TCS", 3900.0, secs(T0, 2)))
+        return ex
+    a, b = make(), make()
+    a.on_tick(PriceTick("TCS", 3905.0, SQ))
+    b.on_time(SQ)
+    b.on_tick(PriceTick("TCS", 3905.0, SQ))
+    for ex in (a, b):
+        ex.on_tick(PriceTick("TCS", 3910.0, secs(SQ, 2)))
+        ex.on_time(CLOSE)
+    assert state_to_dict(a.state) == state_to_dict(b.state)
+    assert a.state.positions == {}
+
+
+def test_tick_before_1510_does_not_square_off(setup):
+    ex, w = setup()
+    ex.on_tick(PriceTick("TCS", 3905.0, secs(SQ, -1)))
+    assert squareoff_orders(ex) == [] and DAY not in ex.state.squared_off_days
