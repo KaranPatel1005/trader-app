@@ -187,12 +187,21 @@ def test_before_squareoff_does_nothing(setup, req):
 
 
 @pytest.mark.parametrize("when", ["2026-12-25 15:35", "2026-12-12 15:35"])  # holiday, Saturday
-def test_non_trading_day_does_nothing(setup, when):
-    ex, w = setup()
+def test_non_trading_day_does_nothing(config, clock, ids, when):
+    ex = Exchange(config, clock, ids)
+    ex.open_wallet("u1", 100000, ist(f"{DAY} 09:00"))
+    ex.state.positions[("w1", "TCS")] = Position("w1", "u1", "TCS", [Lot(5, 3900.0, 1.0)])
     ch = ex.on_time(ist(when))
     assert ch == Changes()
     assert not squareoff_orders(ex)
     assert not ex.state.squared_off_days and not ex.state.closed_days
+
+
+def test_holiday_still_closes_earlier_day(setup):
+    ex, w = setup()
+    ch = ex.on_time(ist("2026-12-12 15:35"))  # Saturday
+    assert (w, "TCS") not in ex.state.positions and len(ch.trades) == 1
+    assert ex.state.closed_days == {DAY} == ex.state.squared_off_days
 
 
 def test_calendar_not_loaded_returns_note(config, ids):
@@ -260,3 +269,89 @@ def test_after_close_nothing_blocked_negative_or_non_finite(setup, req):
     for t in ch.trades:
         _finite_non_negative(t.qty, t.buy_price, t.sell_price, t.buy_charges, t.sell_charges)
         assert math.isfinite(t.gross) and math.isfinite(t.net)
+
+
+# ---- fix round 1 -----------------------------------------------------------------
+
+NEXT = "2026-12-09"
+
+
+def test_missed_day_is_closed_next_morning(setup, req):
+    ex, w = setup()
+    c = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), secs(T0, 5)).orders[0]
+    lot_price = ex.state.positions[(w, "TCS")].lots[-1].price
+    now = ist(f"{NEXT} 09:20")
+    ch = ex.on_time(now)
+    [o] = squareoff_orders(ex)
+    assert o.client_order_id == f"squareoff-{DAY}-TCS-{w}"
+    assert o.placed_at == now and ex.state.orders[o.id].status == Status.FILLED
+    assert (w, "TCS") not in ex.state.positions
+    assert ch.fills[0].at == now
+    # the last tick (10:00:02) is dated DAY, so its ltp is the reference
+    assert ch.fills[0].price == sell_fill(3900.0, 0.05, 0.05)
+    assert lot_price != ch.fills[0].price
+    assert NOTE in ch.notes and len(ch.trades) == 1
+    stored = ex.state.orders[c.id]
+    assert stored.status == Status.CANCELLED and stored.reject_reason == "Day ended"
+    assert ex.state.wallets[w].blocked_cash == 0
+    assert DAY in ex.state.squared_off_days and DAY in ex.state.closed_days
+    assert NEXT not in ex.state.closed_days
+
+
+def test_missed_close_squareoff_not_filled_by_next_day_tick(setup):
+    ex, w = setup()
+    ex.on_time(SQ)
+    [o] = squareoff_orders(ex)
+    lot_price = ex.state.positions[(w, "TCS")].lots[-1].price
+    ch = ex.on_tick(PriceTick("TCS", 3000.0, ist(f"{NEXT} 09:15") + dt.timedelta(seconds=1)))
+    assert ch.fills == [] and ex.state.orders[o.id].status == Status.OPEN
+    now = ist(f"{NEXT} 09:20")
+    ch = ex.on_time(now)
+    assert ex.state.orders[o.id].status == Status.FILLED
+    # the last tick is from NEXT, not DAY, so the newest lot's price is the reference
+    assert ch.fills[0].price == sell_fill(lot_price, 0.05, 0.05)
+    assert ch.fills[0].at == now and NOTE in ch.notes
+    assert (w, "TCS") not in ex.state.positions
+    assert DAY in ex.state.closed_days
+
+
+def test_order_never_filled_by_next_day_tick(setup, req):
+    ex, w = setup(mis_qty=0)
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), T0).orders[0]
+    ch = ex.on_tick(PriceTick("TCS", 3700.0, ist(f"{NEXT} 09:21")))
+    assert ch.fills == [] and ex.state.orders[o.id].status == Status.OPEN
+    assert (w, "TCS") not in ex.state.holdings
+
+
+def test_lost_squared_off_day_keeps_open_squareoff(setup):
+    ex, w = setup()
+    ex.on_time(SQ)
+    [o] = squareoff_orders(ex)
+    ex.state.squared_off_days.clear()
+    ex.on_time(secs(SQ, 5))
+    assert squareoff_orders(ex) == [ex.state.orders[o.id]]
+    assert ex.state.orders[o.id].status == Status.OPEN
+    ex.on_tick(PriceTick("TCS", 3910.0, secs(SQ, 10)))
+    assert ex.state.orders[o.id].status == Status.FILLED
+    assert (w, "TCS") not in ex.state.positions
+
+
+def test_user_cannot_use_squareoff_client_id(setup, req):
+    ex, w = setup()
+    for cid in ("squareoff-x", f"squareoff-{DAY}-TCS-{w}"):
+        o = ex.place(req(cid, "TCS", "BUY", "CNC", "LIMIT", 1, limit=100.0), secs(T0, 5)).orders[0]
+        assert o.status == Status.REJECTED and o.reject_reason == "Invalid order"
+    ex.on_time(SQ)
+    [sq] = squareoff_orders(ex)
+    ex.on_tick(PriceTick("TCS", 3910.0, secs(SQ, 3)))
+    assert ex.state.orders[sq.id].status == Status.FILLED
+    assert (w, "TCS") not in ex.state.positions
+
+
+def test_normal_path_close_does_not_fill_again(setup):
+    ex, w = setup()
+    ex.on_time(SQ)
+    ch = ex.on_tick(PriceTick("TCS", 3910.0, secs(SQ, 3)))
+    assert len(ch.fills) == 1
+    ch = ex.on_time(CLOSE)
+    assert ch.fills == [] and ch.trades == [] and NOTE not in ch.notes

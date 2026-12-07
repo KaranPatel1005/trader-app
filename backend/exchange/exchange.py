@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
+from datetime import date, datetime
 from typing import Callable
 
 from engine.calendar import SessionClock
@@ -198,7 +198,7 @@ class Exchange:
         now = self._require_aware(now)
         st = self._state
         for existing in st.orders.values():
-            if (existing.user_id == req.user_id
+            if (not existing.square_off and existing.user_id == req.user_id
                     and existing.client_order_id == req.client_order_id):
                 return Changes(orders=[existing], notes=["duplicate"])
         if req.wallet_id not in st.wallets:
@@ -207,7 +207,10 @@ class Exchange:
                       req.symbol, _member(Side, req.side), _member(Product, req.product),
                       _member(OrderType, req.type), req.qty, req.limit_price,
                       req.trigger_price, Status.OPEN, now, now)
-        if st.wallets[req.wallet_id].user_id != req.user_id:
+        if (isinstance(req.client_order_id, str)
+                and req.client_order_id.startswith("squareoff-")):
+            reason, blocked, limit, trigger = "Invalid order", 0.0, None, None  # system-only ids
+        elif st.wallets[req.wallet_id].user_id != req.user_id:
             reason, blocked, limit, trigger = "Not your wallet", 0.0, None, None
         else:
             reason, blocked, limit, trigger = self._validate(
@@ -321,6 +324,8 @@ class Exchange:
     def _check_order(self, order: Order, tick: PriceTick) -> Changes:
         if tick.at <= order.placed_at:
             return Changes()  # a tick from before (or at) placement never fills or triggers
+        if tick.at.date() != order.placed_at.date():
+            return Changes()  # DAY validity: an order only fills or triggers on its own day
         cfg, ltp = self._config, tick.ltp
         market = (buy_fill(ltp, cfg.slippage_pct, cfg.tick) if order.side == Side.BUY
                   else sell_fill(ltp, cfg.slippage_pct, cfg.tick))
@@ -423,67 +428,121 @@ class Exchange:
     # ---- end of session ----------------------------------------------------------
 
     def on_time(self, now: datetime) -> Changes:
-        """Run the 15:10 MIS square-off and the 15:30 close, each once per trading day."""
+        """Close any earlier unclosed day, then run today's 15:10 square-off and 15:30 close.
+
+        Each step runs once per trading day (state.squared_off_days / state.closed_days).
+        """
         now = self._require_aware(now)
         st, clock, d = self._state, self._clock, now.date()
+        changes = self._close_earlier_days(now)
         if not clock.calendar_loaded(d):
-            return Changes(notes=["Calendar not loaded"])
+            return changes.merge(Changes(notes=["Calendar not loaded"]))
         if not clock.is_trading_day(d):
-            return Changes()
+            return changes
         day = d.isoformat()
-        changes = Changes()
         if now >= clock.squareoff_at(d) and day not in st.squared_off_days:
-            changes = changes.merge(self._square_off(now, day))
+            changes = changes.merge(self._square_off(now, d, list(st.positions)))
             st.squared_off_days.add(day)
         if now >= clock.close_at(d) and day not in st.closed_days:
-            changes = changes.merge(self._close_day(now))
+            changes = changes.merge(self._close_day(now, d, same_day_price=False))
             st.closed_days.add(day)
         return changes
+
+    def _close_earlier_days(self, now: datetime) -> Changes:
+        """Square off and close every day before today that was never closed, oldest first.
+
+        Never backdated: square-off orders are placed at `now` and fill at `now`.
+        """
+        st, today = self._state, now.date()
+        days = {o.placed_at.date() for o in st.orders.values()
+                if o.status == Status.OPEN and o.placed_at.date() < today}
+        owners: dict[date, list] = {}
+        for key in st.positions:
+            bought = self._last_mis_buy_date(key)
+            if bought is not None and bought < today:
+                owners.setdefault(bought, []).append(key)
+                days.add(bought)
+        changes = Changes()
+        for d in sorted(days):
+            day = d.isoformat()
+            if day in st.closed_days:
+                continue
+            changes = changes.merge(self._square_off(now, d, owners.get(d, [])))
+            changes = changes.merge(self._close_day(now, d, same_day_price=True))
+            st.squared_off_days.add(day)
+            st.closed_days.add(day)
+        return changes
+
+    def _last_mis_buy_date(self, key: tuple[str, str]) -> date | None:
+        """Date of the newest filled MIS BUY for (wallet_id, symbol); a fill sets updated_at."""
+        return max((o.updated_at.date() for o in self._state.orders.values()
+                    if o.status == Status.FILLED and o.product == Product.MIS
+                    and o.side == Side.BUY and (o.wallet_id, o.symbol) == key), default=None)
 
     def _open_orders(self) -> list[Order]:
         return sorted((o for o in self._state.orders.values() if o.status == Status.OPEN),
                       key=lambda o: o.placed_at)
 
-    def _square_off(self, now: datetime, day: str) -> Changes:
-        st, changes = self._state, Changes()
+    @staticmethod
+    def _squareoff_id(day: str, symbol: str, wallet_id: str) -> str:
+        return f"squareoff-{day}-{symbol}-{wallet_id}"
+
+    def _square_off(self, now: datetime, d: date, keys: list) -> Changes:
+        """Cancel OPEN user MIS orders placed on or before `d`; queue a SELL for each position."""
+        st, changes, day = self._state, Changes(), d.isoformat()
         for order in self._open_orders():
-            if order.product == Product.MIS:
+            if (order.product == Product.MIS and not order.square_off
+                    and order.placed_at.date() <= d):
                 changes = changes.merge(self._cancel_at_fill(
                     order, st.wallets[order.wallet_id], now, "MIS square-off"))
-        for (wallet_id, symbol), pos in list(st.positions.items()):
-            if pos.qty <= 0:
+        for wallet_id, symbol in keys:
+            pos = st.positions.get((wallet_id, symbol))
+            if pos is None or pos.qty <= 0:
                 continue
-            user_id = st.wallets[wallet_id].user_id
-            client_order_id = f"squareoff-{day}-{symbol}-{wallet_id}"
-            if any(o.user_id == user_id and o.client_order_id == client_order_id
+            client_order_id = self._squareoff_id(day, symbol, wallet_id)
+            if any(o.square_off and o.wallet_id == wallet_id and o.symbol == symbol
+                   and o.client_order_id == client_order_id
+                   and o.status in (Status.OPEN, Status.FILLED)
                    for o in st.orders.values()):
                 continue
-            order = Order(self._new_id("o"), user_id, wallet_id, client_order_id, symbol,
-                          Side.SELL, Product.MIS, OrderType.MARKET, pos.qty, None, None,
-                          Status.OPEN, now, now, blocked_cash=0.0, square_off=True)
+            order = Order(self._new_id("o"), st.wallets[wallet_id].user_id, wallet_id,
+                          client_order_id, symbol, Side.SELL, Product.MIS, OrderType.MARKET,
+                          pos.qty, None, None, Status.OPEN, now, now, blocked_cash=0.0,
+                          square_off=True)
             st.orders[order.id] = order
             changes = changes.merge(Changes(orders=[order]))
         return changes
 
-    def _close_day(self, now: datetime) -> Changes:
-        st, cfg, changes = self._state, self._config, Changes()
+    def _close_day(self, now: datetime, d: date, same_day_price: bool) -> Changes:
+        """Fill day `d`'s leftover square-offs, then cancel OPEN orders placed on or before `d`.
+
+        The reference price is the last tick's ltp (only if it is dated `d` when
+        same_day_price), else the newest lot's price. These fills are stamped `now`, so a
+        square-off created in the same call has fill.at == placed_at.
+        """
+        st, cfg, changes, filled = self._state, self._config, Changes(), False
+        prefix = f"squareoff-{d.isoformat()}-"
         for order in self._open_orders():
-            if not order.square_off:
+            if not (order.square_off and order.client_order_id.startswith(prefix)):
                 continue
             last = st.last_ticks.get(order.symbol)
-            if last is not None:
+            held = st.positions.get((order.wallet_id, order.symbol))
+            if last is not None and (not same_day_price or last.at.date() == d):
                 ref = last.ltp
-            else:
-                held = st.positions.get((order.wallet_id, order.symbol))
-                if held is None or not held.lots:
-                    changes = changes.merge(self._cancel_at_fill(
-                        order, st.wallets[order.wallet_id], now, "No shares left to sell"))
-                    continue
+            elif held is not None and held.lots:
                 ref = held.lots[-1].price
+            else:
+                changes = changes.merge(self._cancel_at_fill(
+                    order, st.wallets[order.wallet_id], now, "No shares left to sell"))
+                continue
             price = round(sell_fill(ref, cfg.slippage_pct, cfg.tick), 2)
-            changes = changes.merge(self._fill_sell(order, PriceTick(order.symbol, ref, now), price))
+            ch = self._fill_sell(order, PriceTick(order.symbol, ref, now), price)
+            filled = filled or bool(ch.fills)
+            changes = changes.merge(ch)
+        if filled:
             changes = changes.merge(Changes(notes=["Square-off used the last known price"]))
         for order in self._open_orders():
-            changes = changes.merge(self._cancel_at_fill(
-                order, st.wallets[order.wallet_id], now, "Day ended"))
+            if order.placed_at.date() <= d:
+                changes = changes.merge(self._cancel_at_fill(
+                    order, st.wallets[order.wallet_id], now, "Day ended"))
         return changes
