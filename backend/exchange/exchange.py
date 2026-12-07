@@ -60,6 +60,8 @@ class Exchange:
         self._clock = clock
         self._new_id = new_id
         self._state = state if state is not None else ExchangeState.empty()
+        # The date for which earlier days were last checked (a cache, not state).
+        self._earlier_checked_for: date | None = None
 
     @property
     def state(self) -> ExchangeState:
@@ -194,8 +196,16 @@ class Exchange:
 
     # ---- place / modify / cancel -------------------------------------------------
 
+    # Every public action first closes any earlier unclosed day, so nothing done today ever
+    # touches an earlier day's MIS lots or orders. The action's own changes come first in the
+    # returned Changes (callers read orders[0]); the objects are shared, so order is cosmetic.
+
     def place(self, req: OrderRequest, now: datetime) -> Changes:
         now = self._require_aware(now)
+        earlier = self._close_earlier_days(now)
+        return self._place(req, now).merge(earlier)
+
+    def _place(self, req: OrderRequest, now: datetime) -> Changes:
         st = self._state
         for existing in st.orders.values():
             if (not existing.square_off and existing.user_id == req.user_id
@@ -256,6 +266,10 @@ class Exchange:
 
     def cancel(self, order_id: str, user_id: str, now: datetime) -> Changes:
         now = self._require_aware(now)
+        earlier = self._close_earlier_days(now)
+        return self._cancel(order_id, user_id, now).merge(earlier)
+
+    def _cancel(self, order_id: str, user_id: str, now: datetime) -> Changes:
         order, err = self._owned_open(order_id, user_id)
         if err is not None:
             return err
@@ -269,6 +283,12 @@ class Exchange:
     def modify(self, order_id: str, user_id: str, now: datetime, qty: int | None = None,
                limit_price: float | None = None, trigger_price: float | None = None) -> Changes:
         now = self._require_aware(now)
+        earlier = self._close_earlier_days(now)
+        return self._modify(order_id, user_id, now, qty, limit_price,
+                            trigger_price).merge(earlier)
+
+    def _modify(self, order_id: str, user_id: str, now: datetime, qty: int | None,
+                limit_price: float | None, trigger_price: float | None) -> Changes:
         order, err = self._owned_open(order_id, user_id)
         if err is not None:
             return err
@@ -308,15 +328,15 @@ class Exchange:
         last = st.last_ticks.get(tick.symbol)
         if last is not None and at < last.at:
             return Changes()
+        changes = self._close_earlier_days(at)  # before the tick is stored or fills anything
         ltp = round(round(tick.ltp / step) * step, 2)  # snap an off-tick price to the nearest tick
         tick = PriceTick(tick.symbol, ltp, at)
         st.last_ticks[tick.symbol] = tick
         if not self._clock.is_open(at):
-            return Changes()
+            return changes
         open_orders = sorted((o for o in st.orders.values()
                               if o.status == Status.OPEN and o.symbol == tick.symbol),
                              key=lambda o: o.placed_at)
-        changes = Changes()
         for order in open_orders:
             changes = changes.merge(self._check_order(order, tick))
         return changes
@@ -389,7 +409,7 @@ class Exchange:
         if held is None:
             cls = Position if order.product == Product.MIS else Holding
             held = book[key] = cls(order.wallet_id, order.user_id, order.symbol)
-        held.lots.append(Lot(order.qty, price, charges["total"]))
+        held.lots.append(Lot(order.qty, price, charges["total"], tick.at))
         fill = self._record_fill(order, tick, price, charges)
         return Changes(orders=[order], fills=[fill], wallets=[wallet],
                        **self._book_changes(order.product, held))
@@ -449,19 +469,29 @@ class Exchange:
         return changes
 
     def _close_earlier_days(self, now: datetime) -> Changes:
+        """Close earlier unclosed days; scanned at most once per calendar date of `now`."""
+        if self._earlier_checked_for == now.date():
+            return Changes()
+        changes = self._close_days_before(now)
+        self._earlier_checked_for = now.date()
+        return changes
+
+    def _close_days_before(self, now: datetime) -> Changes:
         """Square off and close every day before today that was never closed, oldest first.
 
+        A position belongs to the oldest date among its remaining lots bought before today.
         Never backdated: square-off orders are placed at `now` and fill at `now`.
         """
         st, today = self._state, now.date()
         days = {o.placed_at.date() for o in st.orders.values()
                 if o.status == Status.OPEN and o.placed_at.date() < today}
         owners: dict[date, list] = {}
-        for key in st.positions:
-            bought = self._last_mis_buy_date(key)
-            if bought is not None and bought < today:
-                owners.setdefault(bought, []).append(key)
-                days.add(bought)
+        for key, pos in st.positions.items():
+            earlier = [lot.at.date() for lot in pos.lots
+                       if lot.at is not None and lot.at.date() < today]
+            if earlier:
+                owners.setdefault(min(earlier), []).append(key)
+                days.add(min(earlier))
         changes = Changes()
         for d in sorted(days):
             day = d.isoformat()
@@ -472,12 +502,6 @@ class Exchange:
             st.squared_off_days.add(day)
             st.closed_days.add(day)
         return changes
-
-    def _last_mis_buy_date(self, key: tuple[str, str]) -> date | None:
-        """Date of the newest filled MIS BUY for (wallet_id, symbol); a fill sets updated_at."""
-        return max((o.updated_at.date() for o in self._state.orders.values()
-                    if o.status == Status.FILLED and o.product == Product.MIS
-                    and o.side == Side.BUY and (o.wallet_id, o.symbol) == key), default=None)
 
     def _open_orders(self) -> list[Order]:
         return sorted((o for o in self._state.orders.values() if o.status == Status.OPEN),

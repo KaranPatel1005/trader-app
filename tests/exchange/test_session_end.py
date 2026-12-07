@@ -298,29 +298,30 @@ def test_missed_day_is_closed_next_morning(setup, req):
     assert NEXT not in ex.state.closed_days
 
 
-def test_missed_close_squareoff_not_filled_by_next_day_tick(setup):
+def test_missed_close_squareoff_closed_by_next_day_tick_at_day_price(setup):
     ex, w = setup()
     ex.on_time(SQ)
     [o] = squareoff_orders(ex)
-    lot_price = ex.state.positions[(w, "TCS")].lots[-1].price
-    ch = ex.on_tick(PriceTick("TCS", 3000.0, ist(f"{NEXT} 09:15") + dt.timedelta(seconds=1)))
-    assert ch.fills == [] and ex.state.orders[o.id].status == Status.OPEN
-    now = ist(f"{NEXT} 09:20")
-    ch = ex.on_time(now)
+    first = ist(f"{NEXT} 09:15") + dt.timedelta(seconds=1)
+    ch = ex.on_tick(PriceTick("TCS", 3000.0, first))
+    # D is closed before the D+1 tick is stored, so D's last ltp (3900) is the reference
     assert ex.state.orders[o.id].status == Status.FILLED
-    # the last tick is from NEXT, not DAY, so the newest lot's price is the reference
-    assert ch.fills[0].price == sell_fill(lot_price, 0.05, 0.05)
-    assert ch.fills[0].at == now and NOTE in ch.notes
+    assert [f.price for f in ch.fills] == [sell_fill(3900.0, 0.05, 0.05)]
+    assert ch.fills[0].at == first and NOTE in ch.notes
     assert (w, "TCS") not in ex.state.positions
     assert DAY in ex.state.closed_days
+    assert ex.on_time(ist(f"{NEXT} 09:20")) == Changes()
 
 
 def test_order_never_filled_by_next_day_tick(setup, req):
     ex, w = setup(mis_qty=0)
     o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), T0).orders[0]
     ch = ex.on_tick(PriceTick("TCS", 3700.0, ist(f"{NEXT} 09:21")))
-    assert ch.fills == [] and ex.state.orders[o.id].status == Status.OPEN
+    assert ch.fills == []
+    stored = ex.state.orders[o.id]
+    assert stored.status == Status.CANCELLED and stored.reject_reason == "Day ended"
     assert (w, "TCS") not in ex.state.holdings
+    assert ex.state.wallets[w].blocked_cash == 0
 
 
 def test_lost_squared_off_day_keeps_open_squareoff(setup):
@@ -355,3 +356,55 @@ def test_normal_path_close_does_not_fill_again(setup):
     assert len(ch.fills) == 1
     ch = ex.on_time(CLOSE)
     assert ch.fills == [] and ch.trades == [] and NOTE not in ch.notes
+
+
+# ---- fix round 2 -----------------------------------------------------------------
+
+def test_next_day_buy_does_not_hide_missed_day_lots(setup, req):
+    ex, w = setup()  # D: MIS BUY 10, no on_time
+    first = ist(f"{NEXT} 09:15") + dt.timedelta(seconds=1)
+    ch = ex.on_tick(PriceTick("TCS", 3950.0, first))
+    assert len(ch.trades) == 1 and ch.trades[0].qty == 10
+    assert ch.trades[0].sell_price == sell_fill(3900.0, 0.05, 0.05)
+    assert NOTE in ch.notes
+    assert DAY in ex.state.squared_off_days and DAY in ex.state.closed_days
+    ex.place(req("n1", "TCS", "BUY", "MIS", "MARKET", 1), secs(first, 1))
+    ex.on_tick(PriceTick("TCS", 3950.0, secs(first, 2)))
+    pos = ex.state.positions[(w, "TCS")]
+    assert pos.qty == 1 and all(l.at.date().isoformat() == NEXT for l in pos.lots)
+
+
+def test_next_day_sell_before_on_time_never_sells_missed_day_lots(setup, req):
+    ex, w = setup()
+    now = ist(f"{NEXT} 09:16")
+    ch = ex.place(req("s1", "TCS", "SELL", "MIS", "MARKET", 4), now)
+    # the missed-day close sold all 10 of D's shares at D's last price first
+    [sq] = squareoff_orders(ex)
+    assert sq.status == Status.FILLED and sq.qty == 10 and sq in ch.orders
+    assert [t.qty for t in ch.trades] == [10]
+    assert ch.trades[0].sell_price == sell_fill(3900.0, 0.05, 0.05)
+    assert (w, "TCS") not in ex.state.positions
+    assert ch.orders[0].client_order_id == "s1"
+    assert ch.orders[0].status == Status.REJECTED  # nothing left to sell
+    assert DAY in ex.state.closed_days
+
+
+def test_earlier_day_scan_runs_once_per_date(setup, monkeypatch):
+    ex, w = setup()
+    calls = []
+    real = ex._close_days_before
+    monkeypatch.setattr(ex, "_close_days_before", lambda now: calls.append(now) or real(now))
+    for s in range(1, 6):
+        ex.on_tick(PriceTick("TCS", 3900.0, secs(T0, 10 + s)))
+    assert calls == []  # DAY was already scanned by setup's own calls
+    for m in (16, 17, 18):
+        ex.on_tick(PriceTick("TCS", 3900.0, ist(f"{NEXT} 09:{m}")))
+    assert len(calls) == 1 and ex._earlier_checked_for.isoformat() == NEXT
+
+
+def test_restored_state_starts_with_empty_scan_cache(setup, config, clock, ids):
+    ex, w = setup()
+    ex2 = Exchange(config, clock, ids, state=ex.state)
+    assert ex2._earlier_checked_for is None
+    ch = ex2.on_time(ist(f"{NEXT} 09:20"))
+    assert len(ch.trades) == 1 and DAY in ex2.state.closed_days
