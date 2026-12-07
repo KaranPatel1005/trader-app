@@ -405,3 +405,43 @@ def test_open_orders_of_every_type_round_trip_through_cancel(config, clock):
     ex.cancel(sell.id, "u1", t("10:00", 4))
     ex.on_tick(PriceTick("TCS", 3901.0, t("10:00", 6)))
     _round_trips(ex, ids, config, clock)
+
+
+# ---- fix round 3: square_off orders must be real system orders ----------------------------
+
+SO_ID = "squareoff-2026-12-08-TCS-w1"
+
+FORGED_SQUAREOFF = {
+    "OPEN CNC BUY LIMIT marked square_off, qty 2e7": lambda d: rec(d, "orders", "o3").update(
+        square_off=True, qty=20_000_000),
+    "OPEN MIS BUY marked square_off, qty 2e7": lambda d: rec(d, "orders", "o3").update(
+        square_off=True, qty=20_000_000, product="MIS"),
+    "OPEN BUY marked square_off with a system client id": lambda d: rec(d, "orders", "o3").update(
+        square_off=True, qty=20_000_000, client_order_id=SO_ID),
+    "FILLED MIS BUY marked square_off": lambda d: rec(d, "orders", "o1").update(
+        square_off=True, client_order_id=SO_ID),
+    "square_off SELL LIMIT": lambda d: rec(d, "orders", "o4").update(
+        square_off=True, client_order_id=SO_ID),
+    "square_off CNC SELL MARKET": lambda d: rec(d, "orders", "o4").update(
+        square_off=True, client_order_id=SO_ID, product="CNC", type="MARKET",
+        limit_price=None),
+    "square_off without a system client id": lambda d: rec(d, "orders", "o4").update(
+        square_off=True, type="MARKET", limit_price=None),
+    "user OPEN order with a system client id": _set("orders", "o4", "client_order_id", SO_ID),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FORGED_SQUAREOFF))
+def test_state_from_dict_rejects_forged_square_off(case, saved):
+    FORGED_SQUAREOFF[case](saved)
+    with pytest.raises(ValueError, match="square"):
+        state_from_dict(saved)
+
+
+def test_rejected_user_order_with_system_client_id_round_trips(config, clock, ids):
+    ex = Exchange(config, clock, ids)
+    ex.open_wallet("u1", 100000, t("09:00"))
+    ex.on_tick(PriceTick("TCS", 3900.0, t("10:00")))
+    o = ex.place(buy("u1", "w1", SO_ID, 1), t("10:00", 1)).orders[0]
+    assert o.status == Status.REJECTED and o.square_off is False
+    assert state_from_dict(state_to_dict(ex.state)) == ex.state

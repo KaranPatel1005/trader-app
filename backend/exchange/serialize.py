@@ -21,7 +21,7 @@ from datetime import date, datetime
 
 from engine.nsecore import IST
 
-from backend.exchange.exchange import MAX_QTY
+from backend.exchange.exchange import MAX_QTY, SQUAREOFF_PREFIX
 from backend.exchange.models import (
     ExchangeState, Holding, Lot, Order, OrderType, Position, PriceTick, Product, Side, Status,
     Wallet,
@@ -296,6 +296,22 @@ def _check_prices(o: Order, where: str) -> None:
             _fail(where, f"a {o.type.value} order has no {name}")
 
 
+def _check_squareoff(o: Order, where: str) -> None:
+    """A square_off order has exactly the shape Exchange._new_squareoff builds, and only a
+    system order carries the system client id prefix: place() rejects a user order using it
+    (stored REJECTED, square_off False), so any other order with the prefix is forged."""
+    system_id = o.client_order_id.startswith(SQUAREOFF_PREFIX)
+    if o.square_off:
+        if not (system_id and o.side == Side.SELL and o.product == Product.MIS
+                and o.type == OrderType.MARKET and o.limit_price is None
+                and o.trigger_price is None and o.blocked_cash == 0 and not o.triggered
+                and o.status != Status.REJECTED):
+            _fail(where, "a square_off order must be a system MIS MARKET SELL with a "
+                         f"{SQUAREOFF_PREFIX!r} client id, no prices and no blocked cash")
+    elif system_id and o.status != Status.REJECTED:
+        _fail(where, f"only a system square-off may use a {SQUAREOFF_PREFIX!r} client id")
+
+
 def _check_state(st: ExchangeState) -> None:
     """Raise ValueError unless the decoded state is one the engine could have built."""
     def owner(obj, where, same_user=True):
@@ -313,6 +329,7 @@ def _check_state(st: ExchangeState) -> None:
         owner(o, where, same_user=o.status != Status.REJECTED)
         if o.status != Status.REJECTED and None in (o.symbol, o.side, o.product, o.type):
             _fail(where, "only a rejected order may lack a symbol, side, product or type")
+        _check_squareoff(o, where)
         # place()/modify() cap a user order at MAX_QTY. A system square-off sells a whole
         # position, a sum of buys, so only the int range of INT bounds it.
         if o.qty < (0 if o.status == Status.REJECTED else 1) or (

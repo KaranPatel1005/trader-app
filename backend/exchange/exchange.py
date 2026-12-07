@@ -19,6 +19,8 @@ from backend.exchange.rules import on_tick as price_on_tick
 MAX_PRICE = 10_000_000
 MAX_QTY = 10_000_000
 MAX_WALLET = 1_000_000_000
+# Client order ids of system square-offs; place() rejects user orders that use it.
+SQUAREOFF_PREFIX = "squareoff-"
 
 _STOP_TYPES = (OrderType.SL, OrderType.SLM)
 
@@ -269,7 +271,7 @@ class Exchange:
                       req.symbol, _member(Side, req.side), _member(Product, req.product),
                       _member(OrderType, req.type), req.qty, req.limit_price,
                       req.trigger_price, Status.OPEN, now, now, seq=self._next_seq())
-        if req.client_order_id.startswith("squareoff-"):
+        if req.client_order_id.startswith(SQUAREOFF_PREFIX):
             reason, blocked, limit, trigger = "Invalid order", 0.0, None, None  # system-only ids
         elif st.wallets[req.wallet_id].user_id != req.user_id:
             reason, blocked, limit, trigger = "Not your wallet", 0.0, None, None
@@ -642,7 +644,7 @@ class Exchange:
 
     @staticmethod
     def _squareoff_id(day: str, symbol: str, wallet_id: str) -> str:
-        return f"squareoff-{day}-{symbol}-{wallet_id}"
+        return f"{SQUAREOFF_PREFIX}{day}-{symbol}-{wallet_id}"
 
     def _new_squareoff(self, now: datetime, d: date, wallet_id: str, symbol: str,
                        qty: int) -> Order:
@@ -703,7 +705,7 @@ class Exchange:
         """Fill day `d`'s leftover square-offs, sell any MIS lot still dated `d` or earlier,
         then (if end_day) cancel OPEN orders placed on or before `d` with "Day ended"."""
         st, changes, filled = self._state, Changes(), False
-        prefix = f"squareoff-{d.isoformat()}-"
+        prefix = f"{SQUAREOFF_PREFIX}{d.isoformat()}-"
         for order in self._open_orders():
             if order.square_off and order.client_order_id.startswith(prefix):
                 ch = self._fill_squareoff(order, now, d, same_day_price)
