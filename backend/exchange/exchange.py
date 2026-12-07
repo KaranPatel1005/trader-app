@@ -28,13 +28,20 @@ class Exchange:
     def state(self) -> ExchangeState:
         return self._state
 
+    @staticmethod
+    def _require_aware(now: datetime) -> None:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be a timezone-aware datetime")
+
     def open_wallet(self, user_id: str, amount: float, now: datetime) -> Changes:
+        self._require_aware(now)
         amount = round(amount, 2)
         wallet = Wallet(self._new_id("w"), user_id, amount, amount, 0.0)
         self._state.wallets[wallet.id] = wallet
         return Changes(wallets=[wallet])
 
     def is_stale(self, symbol: str, now: datetime) -> bool:
+        self._require_aware(now)
         tick = self._state.last_ticks.get(symbol)
         if tick is None:
             return True
@@ -60,6 +67,9 @@ class Exchange:
             return "Limit price is required", 0.0
         if type in _STOP_TYPES and trigger_price is None:
             return "Trigger price is required", 0.0
+        for p in (limit_price, trigger_price):
+            if p is not None and p <= 0:
+                return "Price must be greater than 0", 0.0
         for p in (limit_price, trigger_price):
             if p is not None and not price_on_tick(p, cfg.tick):
                 return "Price must be a multiple of ₹0.05", 0.0
@@ -116,6 +126,7 @@ class Exchange:
     # ---- place / modify / cancel -------------------------------------------------
 
     def place(self, req: OrderRequest, now: datetime) -> Changes:
+        self._require_aware(now)
         st = self._state
         for existing in st.orders.values():
             if (existing.user_id == req.user_id
@@ -126,10 +137,13 @@ class Exchange:
         order = Order(self._new_id("o"), req.user_id, req.wallet_id, req.client_order_id,
                       req.symbol, req.side, req.product, req.type, req.qty, req.limit_price,
                       req.trigger_price, Status.OPEN, now, now)
-        reason, blocked = self._validate(
-            wallet_id=req.wallet_id, symbol=req.symbol, side=req.side, product=req.product,
-            type=req.type, qty=req.qty, limit_price=req.limit_price,
-            trigger_price=req.trigger_price, now=now)
+        if st.wallets[req.wallet_id].user_id != req.user_id:
+            reason, blocked = "Not your wallet", 0.0
+        else:
+            reason, blocked = self._validate(
+                wallet_id=req.wallet_id, symbol=req.symbol, side=req.side,
+                product=req.product, type=req.type, qty=req.qty,
+                limit_price=req.limit_price, trigger_price=req.trigger_price, now=now)
         st.orders[order.id] = order
         if reason is not None:
             order.status = Status.REJECTED
@@ -152,6 +166,7 @@ class Exchange:
         return order, None
 
     def cancel(self, order_id: str, user_id: str, now: datetime) -> Changes:
+        self._require_aware(now)
         order, err = self._owned_open(order_id, user_id)
         if err is not None:
             return err
@@ -164,6 +179,7 @@ class Exchange:
 
     def modify(self, order_id: str, user_id: str, now: datetime, qty: int | None = None,
                limit_price: float | None = None, trigger_price: float | None = None) -> Changes:
+        self._require_aware(now)
         order, err = self._owned_open(order_id, user_id)
         if err is not None:
             return err

@@ -115,3 +115,54 @@ def test_cannot_cancel_others_order(setup, req):
     assert ch.notes == ["Not your order"]
     assert ex.state.orders[o.id].status == Status.OPEN
     assert ex.state.wallets[w].blocked_cash == o.blocked_cash
+
+
+def test_negative_limit_price_rejected(setup, req):
+    ex, w = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 100, limit=-1000.0), ist("2026-12-08 10:00")).orders[0]
+    assert o.status == Status.REJECTED
+    assert o.reject_reason == "Price must be greater than 0"
+    assert ex.state.wallets[w].blocked_cash == 0
+    assert o.blocked_cash == 0
+
+
+def test_zero_trigger_rejected(setup, req):
+    ex, _ = setup()
+    o = ex.place(req("c1", "TCS", "SELL", "MIS", "SL-M", 1, trigger=0.0), ist("2026-12-08 10:00")).orders[0]
+    assert o.reject_reason == "Price must be greater than 0"
+
+
+def test_modify_negative_price_leaves_order_unchanged(setup, req):
+    ex, w = setup()
+    t = ist("2026-12-08 10:00")
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), t).orders[0]
+    blocked = ex.state.wallets[w].blocked_cash
+    ch = ex.modify(o.id, "u1", t, limit_price=-5.0)
+    assert ch.notes == ["Price must be greater than 0"]
+    assert ex.state.orders[o.id].limit_price == 3890.0
+    assert ex.state.orders[o.id].blocked_cash == blocked
+    assert ex.state.wallets[w].blocked_cash == blocked
+
+
+def test_other_users_wallet_rejected(setup, req):
+    ex, w = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0, user="u2", wallet=w),
+                 ist("2026-12-08 10:00")).orders[0]
+    assert o.status == Status.REJECTED
+    assert o.reject_reason == "Not your wallet"
+    assert ex.state.wallets[w].blocked_cash == 0
+
+
+def test_naive_datetime_raises(setup, req):
+    ex, _ = setup()
+    naive = dt.datetime(2026, 12, 8, 10, 0)
+    with pytest.raises(ValueError):
+        ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), naive)
+    assert ex.state.orders == {}
+    o = ex.place(req("c2", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), ist("2026-12-08 10:00")).orders[0]
+    with pytest.raises(ValueError):
+        ex.cancel(o.id, "u1", naive)
+    with pytest.raises(ValueError):
+        ex.modify(o.id, "u1", naive, qty=2)
+    with pytest.raises(ValueError):
+        ex.open_wallet("u3", 100, naive)
