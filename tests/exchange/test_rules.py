@@ -22,3 +22,8 @@ def test_on_tick_rejects_junk_and_sub_tick_prices():
     for bad in (1e-7, float("nan"), float("inf"), True, "100", 0.0, -1.0):
         assert not on_tick(bad)
     assert on_tick(3890.0000009) and on_tick(0.05)
+
+
+def test_on_tick_huge_values_do_not_raise():
+    assert not on_tick(1e308)
+    assert not on_tick(10**400)

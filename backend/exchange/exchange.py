@@ -15,7 +15,25 @@ from backend.exchange.models import (
 )
 from backend.exchange.rules import on_tick as price_on_tick
 
+MAX_PRICE = 10_000_000
+MAX_QTY = 10_000_000
+MAX_WALLET = 1_000_000_000
+
 _STOP_TYPES = (OrderType.SL, OrderType.SLM)
+
+
+def _valid_qty(qty) -> bool:
+    return isinstance(qty, int) and not isinstance(qty, bool) and 1 <= qty <= MAX_QTY
+
+
+def _valid_number(p) -> bool:
+    """A real, finite int/float no larger than MAX_PRICE in magnitude (never raises)."""
+    if isinstance(p, bool) or not isinstance(p, (int, float)):
+        return False
+    try:
+        return math.isfinite(p) and abs(p) <= MAX_PRICE
+    except OverflowError:
+        return False
 
 
 class Exchange:
@@ -39,9 +57,14 @@ class Exchange:
 
     def open_wallet(self, user_id: str, amount: float, now: datetime) -> Changes:
         now = self._require_aware(now)
-        if (isinstance(amount, bool) or not isinstance(amount, (int, float))
-                or not math.isfinite(amount) or amount <= 0):
-            raise ValueError("amount must be a finite number greater than 0")
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            raise ValueError("amount must be a number")
+        try:
+            ok = math.isfinite(amount) and amount <= MAX_WALLET and round(amount, 2) > 0
+        except OverflowError:
+            ok = False
+        if not ok:
+            raise ValueError(f"amount must be between 0.01 and {MAX_WALLET}")
         amount = round(amount, 2)
         wallet = Wallet(self._new_id("w"), user_id, amount, amount, 0.0)
         self._state.wallets[wallet.id] = wallet
@@ -66,7 +89,7 @@ class Exchange:
         only checks 1, 3, 4, 6 and 8-11).
         """
         cfg, clock, st = self._config, self._clock, self._state
-        if not isinstance(qty, int) or isinstance(qty, bool) or qty < 1:
+        if not _valid_qty(qty):
             return "Quantity must be a whole number of at least 1", 0.0, None, None
         if symbol not in cfg.universe:
             return "Symbol not in the playground list", 0.0, None, None
@@ -78,8 +101,7 @@ class Exchange:
                 or (type in (OrderType.MARKET, OrderType.LIMIT) and trigger_price is not None)):
             return "Price not used by this order type", 0.0, None, None
         for p in (limit_price, trigger_price):
-            if p is not None and (isinstance(p, bool) or not isinstance(p, (int, float))
-                                  or not math.isfinite(p)):
+            if p is not None and not _valid_number(p):
                 return "Invalid price", 0.0, None, None
         for p in (limit_price, trigger_price):
             if p is not None and p <= 0:
@@ -123,7 +145,10 @@ class Exchange:
             else:
                 price = ltp * buffer
             rates = cfg.intraday if product == Product.MIS else cfg.delivery
-            blocked = round(qty * price + leg_charges(Side.BUY, qty, price, rates)["total"], 2)
+            charges = leg_charges(Side.BUY, qty, price, rates)["total"]
+            blocked = round(qty * price + charges, 2)
+            if not (math.isfinite(charges) and math.isfinite(blocked)):
+                return "Not enough free cash", 0.0, None, None
             available = wallet.free_cash
             if exclude_order_id is not None:
                 available = round(available + st.orders[exclude_order_id].blocked_cash, 2)
@@ -165,6 +190,10 @@ class Exchange:
         st.orders[order.id] = order
         if reason is None:
             order.limit_price, order.trigger_price = limit, trigger
+        else:
+            order.qty = req.qty if _valid_qty(req.qty) else 0
+            order.limit_price = self._clean_price(req.limit_price)
+            order.trigger_price = self._clean_price(req.trigger_price)
         if reason is not None:
             order.status = Status.REJECTED
             order.reject_reason = reason
@@ -174,6 +203,12 @@ class Exchange:
             order.blocked_cash = blocked
             wallet.blocked_cash = round(wallet.blocked_cash + blocked, 2)
         return Changes(orders=[order], wallets=[wallet])
+
+    def _clean_price(self, p) -> float | None:
+        """A price that passes the basic checks, normalised to the tick; otherwise None."""
+        if p is None or not _valid_number(p) or p <= 0 or not price_on_tick(p, self._config.tick):
+            return None
+        return round(round(p / self._config.tick) * self._config.tick, 2)
 
     def _owned_open(self, order_id: str, user_id: str) -> tuple[Order | None, Changes | None]:
         order = self._state.orders.get(order_id)

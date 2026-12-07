@@ -1,3 +1,5 @@
+import dataclasses
+import json
 import datetime as dt
 
 import pytest
@@ -258,3 +260,52 @@ def test_is_stale_naive_raises(setup):
     ex, _ = setup()
     with pytest.raises(ValueError):
         ex.is_stale("TCS", dt.datetime(2026, 12, 8, 10, 0))
+
+
+def test_huge_qty_and_price_rejected_on_place(setup, req):
+    ex, w = setup()
+    t = ist("2026-12-08 10:00")
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10**9, limit=1e300), t).orders[0]
+    assert o.status == Status.REJECTED
+    o = ex.place(req("c2", "TCS", "BUY", "MIS", "LIMIT", 10**306, limit=3890.0), t).orders[0]
+    assert o.reject_reason == "Quantity must be a whole number of at least 1"
+    assert ex.state.wallets[w].blocked_cash == 0
+
+
+def test_huge_qty_rejected_on_modify(setup, req):
+    ex, w = setup()
+    t = ist("2026-12-08 10:00")
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), t).orders[0]
+    blocked = o.blocked_cash
+    ch = ex.modify(o.id, "u1", t, qty=10**306)
+    assert ch.notes == ["Quantity must be a whole number of at least 1"]
+    assert ex.state.orders[o.id].qty == 10
+    assert ex.state.orders[o.id].blocked_cash == blocked
+    assert ex.state.wallets[w].blocked_cash == blocked
+
+
+@pytest.mark.parametrize("bad", [1e308, 10**400])
+def test_huge_price_is_invalid_not_an_exception(setup, req, bad):
+    ex, w = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=bad), ist("2026-12-08 10:00")).orders[0]
+    assert o.reject_reason == "Invalid price"
+    assert ex.state.wallets[w].blocked_cash == 0
+
+
+def test_rejected_order_stores_clean_values(setup, req):
+    ex, _ = setup()
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=float("nan")), ist("2026-12-08 10:00")).orders[0]
+    assert o.status == Status.REJECTED
+    assert o.limit_price is None
+    json.dumps(dataclasses.asdict(o), default=str, allow_nan=False)
+    assert o == o
+    o2 = ex.place(req("c2", "TCS", "BUY", "MIS", "LIMIT", float("nan"), limit=3890.0), ist("2026-12-08 10:00")).orders[0]
+    assert o2.qty == 0 and o2.limit_price == 3890.0
+    json.dumps(dataclasses.asdict(o2), default=str, allow_nan=False)
+
+
+@pytest.mark.parametrize("amount", [0.001, 10**400, 2e9])
+def test_open_wallet_rejects_tiny_and_huge(setup, amount):
+    ex, _ = setup()
+    with pytest.raises(ValueError):
+        ex.open_wallet("u9", amount, ist("2026-12-08 10:00"))

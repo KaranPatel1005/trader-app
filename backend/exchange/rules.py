@@ -7,12 +7,15 @@ from backend.exchange.models import Side
 
 
 def on_tick(price: float, tick: float = 0.05) -> bool:
-    if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price):
+    try:
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price):
+            return False
+        if price < tick - 1e-6:
+            return False
+        n = price / tick
+        return abs(n - round(n)) * tick < 1e-6
+    except OverflowError:
         return False
-    if price < tick - 1e-6:
-        return False
-    n = price / tick
-    return abs(n - round(n)) * tick < 1e-6
 
 
 def buy_fill(ltp: float, slippage_pct: float, tick: float) -> float:
