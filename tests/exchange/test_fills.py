@@ -31,7 +31,7 @@ def tick(ex, ltp, seconds, symbol="TCS"):
 
 def test_market_ignores_tick_at_same_instant(setup, req):
     ex, w = setup()
-    o = ex.place(req("c1", "TCS", "BUY", "MIS", "MARKET", 10), T0).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "MARKET", 10), T0).result
     tick(ex, 3900.0, 0)
     assert ex.state.orders[o.id].status == Status.OPEN
     ch = tick(ex, 3900.0, 2)
@@ -68,7 +68,7 @@ def test_market_buy_then_market_sell_round_trip(setup, req):
 
 def test_limit_buy_fills_at_better_price(setup, req):
     ex, w = setup()
-    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), T0).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), T0).result
     tick(ex, 3895.0, 1)
     assert ex.state.orders[o.id].status == Status.OPEN
     ch = tick(ex, 3885.0, 2)
@@ -85,7 +85,7 @@ def test_slm_sell_triggers_and_fills_with_slippage(setup, req):
     ex, w = setup()
     ex.place(req("c1", "TCS", "BUY", "MIS", "MARKET", 10), T0)
     tick(ex, 3900.0, 2)
-    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL-M", 10, trigger=3850.0), at(3)).orders[0]
+    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL-M", 10, trigger=3850.0), at(3)).result
     tick(ex, 3851.0, 4)
     assert ex.state.orders[o.id].status == Status.OPEN
     ch = tick(ex, 3849.0, 5)
@@ -97,7 +97,7 @@ def test_sl_becomes_limit(setup, req):
     ex, w = setup()
     ex.place(req("c1", "TCS", "BUY", "MIS", "MARKET", 10), T0)
     tick(ex, 3900.0, 2)
-    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL", 10, limit=3845.0, trigger=3850.0), at(3)).orders[0]
+    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL", 10, limit=3845.0, trigger=3850.0), at(3)).result
     ch = tick(ex, 3849.0, 4)
     o = ex.state.orders[o.id]
     assert o.triggered is True
@@ -109,7 +109,7 @@ def test_sl_triggered_but_below_limit_stays_open_and_triggered(setup, req):
     ex, w = setup()
     ex.place(req("c1", "TCS", "BUY", "MIS", "MARKET", 10), T0)
     tick(ex, 3900.0, 2)
-    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL", 10, limit=3845.0, trigger=3850.0), at(3)).orders[0]
+    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL", 10, limit=3845.0, trigger=3850.0), at(3)).result
     ch = tick(ex, 3840.0, 4)
     assert ex.state.orders[o.id].triggered is True
     assert ex.state.orders[o.id].status == Status.OPEN
@@ -122,7 +122,7 @@ def test_sl_triggered_but_below_limit_stays_open_and_triggered(setup, req):
 def test_market_buy_gap_beyond_buffer_cancels(setup, req):
     blocked = round(10 * 1010.0 + leg_charges(Side.BUY, 10, 1010.0, INTRADAY)["total"], 2)
     ex, w = setup(cash=blocked, symbol="HAL", ltp=1000.0)
-    o = ex.place(req("c1", "HAL", "BUY", "MIS", "MARKET", 10), T0).orders[0]
+    o = ex.place(req("c1", "HAL", "BUY", "MIS", "MARKET", 10), T0).result
     assert o.status == Status.OPEN and o.blocked_cash == blocked
     ch = tick(ex, 1100.0, 2, symbol="HAL")
     o = ex.state.orders[o.id]
@@ -180,7 +180,7 @@ def test_sell_fill_with_no_shares_is_cancelled(setup, req):
     ex, w = setup()
     ex.place(req("c1", "TCS", "BUY", "MIS", "MARKET", 10), T0)
     tick(ex, 3900.0, 2)
-    o = ex.place(req("c2", "TCS", "SELL", "MIS", "LIMIT", 10, limit=3950.0), at(3)).orders[0]
+    o = ex.place(req("c2", "TCS", "SELL", "MIS", "LIMIT", 10, limit=3950.0), at(3)).result
     del ex.state.positions[(w, "TCS")]
     cash = ex.state.wallets[w].cash
     ch = tick(ex, 3950.0, 4)
@@ -209,7 +209,7 @@ def test_bad_ltp_is_ignored(setup, req, bad):
 
 def test_older_tick_is_ignored(setup, req):
     ex, w = setup()
-    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), T0).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), T0).result
     tick(ex, 3900.0, 5)
     ch = tick(ex, 3800.0, 2)
     assert ch == Changes()
@@ -220,7 +220,7 @@ def test_older_tick_is_ignored(setup, req):
 
 def test_tick_while_market_closed_fills_nothing(setup, req):
     ex, w = setup()
-    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), T0).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), T0).result
     closed = ist("2026-12-08 15:30")
     ch = ex.on_tick(PriceTick("TCS", 3800.0, closed))
     assert ch.fills == []
@@ -240,9 +240,9 @@ def test_naive_tick_time_raises_and_aware_is_converted(setup, req):
 
 def test_orders_checked_in_placed_order(setup, req):
     ex, w = setup()
-    a = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), T0).orders[0]
+    a = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), T0).result
     tick(ex, 3900.0, 1)
-    b = ex.place(req("c2", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), at(1)).orders[0]
+    b = ex.place(req("c2", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), at(1)).result
     ch = tick(ex, 3880.0, 2)
     assert [f.order_id for f in ch.fills] == [a.id, b.id]
     assert ex.state.positions[(w, "TCS")].qty == 2
@@ -304,7 +304,7 @@ def test_split_lot_buy_charges_add_up_and_stay_non_negative(setup, req):
 
 def test_limit_ignores_tick_stamped_before_placed_at(setup, req):
     ex, w = setup()
-    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), at(30)).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), at(30)).result
     ch = tick(ex, 3885.0, 10)
     assert ex.state.last_ticks["TCS"].at == at(10)
     assert ex.state.orders[o.id].status == Status.OPEN
@@ -315,7 +315,7 @@ def test_slm_ignores_same_instant_tick(setup, req):
     ex, w = setup()
     ex.place(req("c1", "TCS", "BUY", "MIS", "MARKET", 10), T0)
     tick(ex, 3900.0, 2)
-    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL-M", 10, trigger=3850.0), at(3)).orders[0]
+    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL-M", 10, trigger=3850.0), at(3)).result
     tick(ex, 3849.0, 3)
     assert ex.state.orders[o.id].status == Status.OPEN
     tick(ex, 3849.0, 4)
@@ -326,7 +326,7 @@ def test_sub_tick_ltp_is_ignored(setup, req):
     ex, w = setup(symbol="HAL", ltp=1.0)
     ex.place(req("c1", "HAL", "BUY", "MIS", "MARKET", 10), T0)
     tick(ex, 1.0, 2, symbol="HAL")
-    o = ex.place(req("c2", "HAL", "SELL", "MIS", "MARKET", 10), at(3)).orders[0]
+    o = ex.place(req("c2", "HAL", "SELL", "MIS", "MARKET", 10), at(3)).result
     ch = tick(ex, 0.01, 4, symbol="HAL")
     assert ch == Changes()
     assert ex.state.orders[o.id].status == Status.OPEN
@@ -335,7 +335,7 @@ def test_sub_tick_ltp_is_ignored(setup, req):
 
 def test_off_tick_ltp_snaps_to_nearest_tick(setup, req):
     ex, w = setup()
-    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), T0).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 10, limit=3890.0), T0).result
     ch = tick(ex, 3885.03, 1)
     assert ex.state.last_ticks["TCS"].ltp == 3885.05
     assert ex.state.orders[o.id].status == Status.FILLED
@@ -345,7 +345,7 @@ def test_off_tick_ltp_snaps_to_nearest_tick(setup, req):
 def _triggered_sl(ex, req):
     ex.place(req("c1", "TCS", "BUY", "MIS", "MARKET", 10), T0)
     tick(ex, 3900.0, 2)
-    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL", 10, limit=3845.0, trigger=3850.0), at(3)).orders[0]
+    o = ex.place(req("c2", "TCS", "SELL", "MIS", "SL", 10, limit=3845.0, trigger=3850.0), at(3)).result
     tick(ex, 3840.0, 4)
     assert ex.state.orders[o.id].triggered and ex.state.orders[o.id].status == Status.OPEN
     return o

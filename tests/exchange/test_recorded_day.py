@@ -132,7 +132,7 @@ def run(ex, d, script, log, start=0, stop=SESSION + 1, on_time_until=SESSION, sk
         now = at(d, s)
         for req in script.get(s, []):
             ch = log.take(ex.place(req, now))
-            log.orders.append(ch.orders[0])
+            log.orders.append(ch.result)
         if s % 2 == 0:
             for symbol in sorted(BASES):
                 log.take(ex.on_tick(PriceTick(symbol, price(symbol, s), now)))

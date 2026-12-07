@@ -333,7 +333,7 @@ def test_rejected_order_for_another_wallet_round_trips(config, clock, ids):
     ex = Exchange(config, clock, ids)
     ex.open_wallet("u1", 100000, t("09:00"))
     ex.on_tick(PriceTick("TCS", 3900.0, t("10:00")))
-    o = ex.place(buy("u2", "w1", "c1", 1), t("10:00", 1)).orders[0]
+    o = ex.place(buy("u2", "w1", "c1", 1), t("10:00", 1)).result
     assert o.status == Status.REJECTED and o.reject_reason == "Not your wallet"
     assert state_from_dict(state_to_dict(ex.state)) == ex.state
 
@@ -351,7 +351,7 @@ def _two_max_buys(clock):
     ex.on_tick(PriceTick("PENNY", 0.05, t("10:00")))
     for i in range(2):
         o = ex.place(OrderRequest("u1", "w1", f"c{i}", "PENNY", Side.BUY, Product.MIS,
-                                  OrderType.MARKET, 10_000_000), t("10:00", 1 + i)).orders[0]
+                                  OrderType.MARKET, 10_000_000), t("10:00", 1 + i)).result
         assert o.status == Status.OPEN
     ex.on_tick(PriceTick("PENNY", 0.05, t("10:00", 5)))
     assert ex.state.positions[("w1", "PENNY")].qty == 20_000_000
@@ -398,7 +398,7 @@ def test_open_orders_of_every_type_round_trip_through_cancel(config, clock):
             ("c6", Side.SELL, OrderType.SLM, None, 3800.0)]
     for cid, side, typ, limit, trigger in reqs:
         o = ex.place(OrderRequest("u1", "w1", cid, "TCS", side, Product.MIS, typ, 1, limit,
-                                  trigger), t("10:00", 3)).orders[0]
+                                  trigger), t("10:00", 3)).result
         assert o.status == Status.OPEN, cid
     _round_trips(ex, ids, config, clock)
     sell = next(o for o in ex.state.orders.values() if o.client_order_id == "c4")
@@ -442,6 +442,6 @@ def test_rejected_user_order_with_system_client_id_round_trips(config, clock, id
     ex = Exchange(config, clock, ids)
     ex.open_wallet("u1", 100000, t("09:00"))
     ex.on_tick(PriceTick("TCS", 3900.0, t("10:00")))
-    o = ex.place(buy("u1", "w1", SO_ID, 1), t("10:00", 1)).orders[0]
+    o = ex.place(buy("u1", "w1", SO_ID, 1), t("10:00", 1)).result
     assert o.status == Status.REJECTED and o.square_off is False
     assert state_from_dict(state_to_dict(ex.state)) == ex.state

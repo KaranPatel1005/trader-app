@@ -21,6 +21,9 @@ MAX_QTY = 10_000_000
 MAX_WALLET = 1_000_000_000
 # Client order ids of system square-offs; place() rejects user orders that use it.
 SQUAREOFF_PREFIX = "squareoff-"
+# The MIS time-rule reject reasons (place and modify).
+MIS_ENTRY_CLOSED = "Intraday entries close at 15:00"
+MIS_SQUARING_OFF = "Intraday positions are being squared off"
 
 _STOP_TYPES = (OrderType.SL, OrderType.SLM)
 
@@ -129,18 +132,20 @@ class Exchange:
 
     def _validate(self, *, wallet_id: str, symbol: str, side: Side, product: Product,
                   type: OrderType, qty, limit_price, trigger_price, now: datetime,
-                  exclude_order_id: str | None = None, entry_checks: bool = True,
-                  stop_check: bool = True
+                  exclude_order_id: str | None = None, check_calendar: bool = True,
+                  check_stop_crossed: bool = True
                   ) -> tuple[str | None, float, float | None, float | None]:
         """Return (reject reason or None, cash to block, limit, trigger). The first failure wins.
 
         Check order: side/product/type are enum members; qty; symbol in the universe; required
         prices present; no unused price; prices valid, > 0 and on the tick; calendar loaded*;
-        market open; MIS entry cutoff / square-off*; price live; stop not already crossed**;
-        SL limit on the far side of the trigger; free cash (BUY) or free shares (SELL).
+        market open; MIS entry cutoff / square-off (_mis_cutoff_reason, place and modify);
+        price live; stop not already crossed**; SL limit on the far side of the trigger; free
+        cash (BUY) or free shares (SELL).
 
-        * skipped when entry_checks=False (modify).
-        ** skipped when stop_check=False (modify of an SL that has already triggered).
+        * skipped when check_calendar=False (modify: an open order's day is already known to
+          be a trading day; a closed market still answers "Market closed").
+        ** skipped when check_stop_crossed=False (modify of an SL that has already triggered).
         """
         cfg, clock, st = self._config, self._clock, self._state
         side, product, type = _member(Side, side), _member(Product, product), _member(OrderType, type)
@@ -170,23 +175,20 @@ class Exchange:
             limit_price = round(round(limit_price / cfg.tick) * cfg.tick, 2)
         if trigger_price is not None:
             trigger_price = round(round(trigger_price / cfg.tick) * cfg.tick, 2)
-        if entry_checks and not clock.calendar_loaded(now.date()):
+        if check_calendar and not clock.calendar_loaded(now.date()):
             return f"Trading calendar for {now.year} is not loaded", 0.0, None, None
         if not clock.is_open(now):
             return "Market closed", 0.0, None, None
-        if entry_checks and product == Product.MIS:
-            squared = now.date().isoformat() in st.squared_off_days
-            if side == Side.BUY and (squared or not clock.mis_entries_allowed(now)):
-                return "Intraday entries close at 15:00", 0.0, None, None
-            if side == Side.SELL and (squared or now >= clock.squareoff_at(now.date())):
-                return "Intraday positions are being squared off", 0.0, None, None
+        cutoff = self._mis_cutoff_reason(side, product, now)
+        if cutoff is not None:
+            return cutoff, 0.0, None, None
         if self.is_stale(symbol, now):
             return "Price not live right now", 0.0, None, None
         ltp = st.last_ticks[symbol].ltp
         if type in _STOP_TYPES:
-            if stop_check and side == Side.SELL and not trigger_price < ltp:
+            if check_stop_crossed and side == Side.SELL and not trigger_price < ltp:
                 return "Trigger price already crossed", 0.0, None, None
-            if stop_check and side == Side.BUY and not trigger_price > ltp:
+            if check_stop_crossed and side == Side.BUY and not trigger_price > ltp:
                 return "Trigger price already crossed", 0.0, None, None
             if type == OrderType.SL:
                 if side == Side.SELL and limit_price > trigger_price:
@@ -224,11 +226,26 @@ class Exchange:
             return "Not enough shares to sell", 0.0, None, None
         return None, 0.0, limit_price, trigger_price
 
+    def _mis_cutoff_reason(self, side: Side, product: Product, now: datetime) -> str | None:
+        """The MIS time rule, for place and modify alike (spec: no new MIS entries after
+        15:00): an MIS BUY once MIS entries are no longer allowed (15:00, or the day is
+        already squared off), and an MIS SELL at or after the square-off time or once the day
+        is squared off, are refused. None for CNC or inside the window."""
+        if product != Product.MIS:
+            return None
+        squared = now.date().isoformat() in self._state.squared_off_days
+        if side == Side.BUY and (squared or not self._clock.mis_entries_allowed(now)):
+            return MIS_ENTRY_CLOSED
+        if side == Side.SELL and (squared or now >= self._clock.squareoff_at(now.date())):
+            return MIS_SQUARING_OFF
+        return None
+
     # ---- place / modify / cancel -------------------------------------------------
 
     # Every public action first closes any earlier unclosed day, so nothing done today ever
-    # touches an earlier day's MIS lots or orders. The action's own changes come first in the
-    # returned Changes (callers read orders[0]); the objects are shared, so order is cosmetic.
+    # touches an earlier day's MIS lots or orders. The returned Changes merges the action's
+    # own changes with that close, which may touch other users' entities, so list order means
+    # nothing: the order the caller acted on is Changes.result.
 
     # Everything that can raise runs before the earlier-day close, so its changes are never lost.
 
@@ -266,7 +283,7 @@ class Exchange:
         for existing in st.orders.values():
             if (not existing.square_off and existing.user_id == req.user_id
                     and existing.client_order_id == req.client_order_id):
-                return Changes(orders=[existing], notes=["duplicate"])
+                return Changes(orders=[existing], notes=["duplicate"], result=existing)
         order = Order(self._new_id("o"), req.user_id, req.wallet_id, req.client_order_id,
                       req.symbol, _member(Side, req.side), _member(Product, req.product),
                       _member(OrderType, req.type), req.qty, req.limit_price,
@@ -293,12 +310,12 @@ class Exchange:
         if reason is not None:
             order.status = Status.REJECTED
             order.reject_reason = reason
-            return Changes(orders=[order])
+            return Changes(orders=[order], result=order)
         wallet = st.wallets[req.wallet_id]
         if order.side == Side.BUY:
             order.blocked_cash = blocked
             wallet.blocked_cash = round(wallet.blocked_cash + blocked, 2)
-        return Changes(orders=[order], wallets=[wallet])
+        return Changes(orders=[order], wallets=[wallet], result=order)
 
     def _next_seq(self) -> int:
         seq = self._state.order_seq
@@ -357,7 +374,7 @@ class Exchange:
         order.blocked_cash = 0.0
         order.status = Status.CANCELLED
         order.updated_at = now
-        return Changes(orders=[order], wallets=[wallet])
+        return Changes(orders=[order], wallets=[wallet], result=order)
 
     def modify(self, order_id: str, user_id: str, now: datetime, qty: int | None = None,
                limit_price: float | None = None, trigger_price: float | None = None) -> Changes:
@@ -388,8 +405,8 @@ class Exchange:
         reason, blocked, new_limit, new_trigger = self._validate(
             wallet_id=order.wallet_id, symbol=order.symbol, side=order.side,
             product=order.product, type=order.type, qty=new_qty, limit_price=new_limit,
-            trigger_price=new_trigger, now=now, exclude_order_id=order.id, entry_checks=False,
-            stop_check=not order.triggered)
+            trigger_price=new_trigger, now=now, exclude_order_id=order.id,
+            check_calendar=False, check_stop_crossed=not order.triggered)
         if reason is not None:
             return Changes(notes=[reason])
         wallet = self._state.wallets[order.wallet_id]
@@ -398,7 +415,7 @@ class Exchange:
             order.blocked_cash = blocked
         order.qty, order.limit_price, order.trigger_price = new_qty, new_limit, new_trigger
         order.updated_at = now
-        return Changes(orders=[order], wallets=[wallet])
+        return Changes(orders=[order], wallets=[wallet], result=order)
 
     # ---- live fills --------------------------------------------------------------
 

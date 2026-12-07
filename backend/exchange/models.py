@@ -1,7 +1,7 @@
 """Data model for the practice exchange. Pure dataclasses, no I/O."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
@@ -184,8 +184,21 @@ def _key_pos(x):
     return (x.wallet_id, x.symbol)
 
 
+_CHANGE_KEYS = {"orders": _key_id, "fills": _key_id, "wallets": _key_id, "trades": _key_id,
+                "positions": _key_pos, "holdings": _key_pos, "notes": lambda n: n}
+
+
 @dataclass
 class Changes:
+    """Everything one call changed. The lists may hold other users' entities (an action first
+    closes earlier days for everyone), and their objects are the engine's live ones: serialise
+    them before the next call (see README.md).
+
+    `result` is the order the caller acted on: set by place (the new order, accepted or
+    rejected, or the existing order on a duplicate client_order_id), and by modify and cancel
+    when they applied. It is None for a refused modify or cancel (the reason is in notes) and
+    for every other call. Answer the caller from `result`, never from orders[0].
+    """
     orders: list = field(default_factory=list)
     fills: list = field(default_factory=list)
     wallets: list = field(default_factory=list)
@@ -193,20 +206,21 @@ class Changes:
     holdings: list = field(default_factory=list)
     trades: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    result: Order | None = None
 
     def merge(self, other: Changes) -> Changes:
-        """Combine two change sets; items with the same identity collapse to the latest."""
-        keys = {"orders": _key_id, "fills": _key_id, "wallets": _key_id, "trades": _key_id,
-                "positions": _key_pos, "holdings": _key_pos, "notes": lambda n: n}
+        """Combine two change sets; items with the same identity collapse to the latest, which
+        moves to the end. `result` is kept from whichever side has one (other's if both)."""
         out = {}
-        for f in fields(self):
+        for name, key in _CHANGE_KEYS.items():
             merged: dict = {}
-            for item in getattr(self, f.name) + getattr(other, f.name):
-                k = keys[f.name](item)
+            for item in getattr(self, name) + getattr(other, name):
+                k = key(item)
                 merged.pop(k, None)  # latest wins, and moves to the end
                 merged[k] = item
-            out[f.name] = list(merged.values())
-        return Changes(**out)
+            out[name] = list(merged.values())
+        result = other.result if other.result is not None else self.result
+        return Changes(**out, result=result)
 
 
 @dataclass(frozen=True)

@@ -79,9 +79,9 @@ def test_squareoff_skips_existing_client_order_id(setup):
 def test_open_sell_cancelled_when_squared_off(setup, req):
     ex, w = setup()
     sell = ex.place(req("s1", "TCS", "SELL", "MIS", "LIMIT", 10, limit=3990.0),
-                    secs(T0, 5)).orders[0]
+                    secs(T0, 5)).result
     buy = ex.place(req("b2", "TCS", "BUY", "MIS", "LIMIT", 5, limit=3800.0),
-                   secs(T0, 6)).orders[0]
+                   secs(T0, 6)).result
     assert ex.state.wallets[w].blocked_cash == buy.blocked_cash > 0
     ch = ex.on_time(SQ)
     for o in (sell, buy):
@@ -141,7 +141,7 @@ def test_close_without_last_tick_uses_newest_lot_price(setup, req):
 
 def test_close_cancels_open_orders_and_releases_cash(setup, req):
     ex, w = setup(mis_qty=0)
-    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 5, limit=3800.0), T0).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 5, limit=3800.0), T0).result
     assert o.blocked_cash > 0
     ch = ex.on_time(CLOSE)
     stored = ex.state.orders[o.id]
@@ -157,7 +157,7 @@ def test_close_cancels_triggered_sl(setup, req):
     ex.place(req("c1", "TCS", "BUY", "CNC", "MARKET", 10), T0)
     ex.on_tick(PriceTick("TCS", 3900.0, secs(T0, 2)))
     sl = ex.place(req("c2", "TCS", "SELL", "CNC", "SL", 10, limit=3845.0, trigger=3850.0),
-                  secs(T0, 3)).orders[0]
+                  secs(T0, 3)).result
     ex.on_tick(PriceTick("TCS", 3840.0, secs(T0, 4)))
     assert ex.state.orders[sl.id].triggered
     ex.on_time(CLOSE)
@@ -179,7 +179,7 @@ def test_cnc_holdings_survive_close(setup, req):
 def test_before_squareoff_does_nothing(setup, req):
     ex, w = setup()
     o = ex.place(req("s1", "TCS", "SELL", "MIS", "LIMIT", 10, limit=3990.0),
-                 secs(T0, 5)).orders[0]
+                 secs(T0, 5)).result
     ch = ex.on_time(secs(SQ, -1))
     assert ch == Changes()
     assert ex.state.orders[o.id].status == Status.OPEN
@@ -278,7 +278,7 @@ NEXT = "2026-12-09"
 
 def test_missed_day_is_closed_next_morning(setup, req):
     ex, w = setup()
-    c = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), secs(T0, 5)).orders[0]
+    c = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), secs(T0, 5)).result
     lot_price = ex.state.positions[(w, "TCS")].lots[-1].price
     now = ist(f"{NEXT} 09:20")
     ch = ex.on_time(now)
@@ -315,7 +315,7 @@ def test_missed_close_squareoff_closed_by_next_day_tick_at_day_price(setup):
 
 def test_order_never_filled_by_next_day_tick(setup, req):
     ex, w = setup(mis_qty=0)
-    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), T0).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), T0).result
     ch = ex.on_tick(PriceTick("TCS", 3700.0, ist(f"{NEXT} 09:21")))
     assert ch.fills == []
     stored = ex.state.orders[o.id]
@@ -340,7 +340,7 @@ def test_lost_squared_off_day_keeps_open_squareoff(setup):
 def test_user_cannot_use_squareoff_client_id(setup, req):
     ex, w = setup()
     for cid in ("squareoff-x", f"squareoff-{DAY}-TCS-{w}"):
-        o = ex.place(req(cid, "TCS", "BUY", "CNC", "LIMIT", 1, limit=100.0), secs(T0, 5)).orders[0]
+        o = ex.place(req(cid, "TCS", "BUY", "CNC", "LIMIT", 1, limit=100.0), secs(T0, 5)).result
         assert o.status == Status.REJECTED and o.reject_reason == "Invalid order"
     ex.on_time(SQ)
     [sq] = squareoff_orders(ex)
@@ -384,8 +384,8 @@ def test_next_day_sell_before_on_time_never_sells_missed_day_lots(setup, req):
     assert [t.qty for t in ch.trades] == [10]
     assert ch.trades[0].sell_price == sell_fill(3900.0, 0.05, 0.05)
     assert (w, "TCS") not in ex.state.positions
-    assert ch.orders[0].client_order_id == "s1"
-    assert ch.orders[0].status == Status.REJECTED  # nothing left to sell
+    assert ch.result.client_order_id == "s1"
+    assert ch.result.status == Status.REJECTED  # nothing left to sell
     assert DAY in ex.state.closed_days
 
 
@@ -466,7 +466,7 @@ def test_place_and_tick_on_closed_date_are_rejected(setup, req):
     ex, w = setup(mis_qty=0)
     ex.on_time(CLOSE)
     late = secs(CLOSE, 60)
-    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), late).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), late).result
     assert o.status == Status.REJECTED and o.reject_reason == "Market closed"
     last = ex.state.last_ticks["TCS"]
     assert ex.on_tick(PriceTick("TCS", 3700.0, secs(late, 1))) == Changes()
@@ -475,7 +475,7 @@ def test_place_and_tick_on_closed_date_are_rejected(setup, req):
 
 def test_modify_on_closed_date_returns_market_closed(setup, req):
     ex, w = setup(mis_qty=0)
-    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), T0).orders[0]
+    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3800.0), T0).result
     ex.state.closed_days.add(DAY)  # e.g. a restored state
     assert ex.modify(o.id, "u1", secs(T0, 5), limit_price=3790.0) == Changes(
         notes=["Market closed"])
