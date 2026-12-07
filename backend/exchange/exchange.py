@@ -8,6 +8,7 @@ from typing import Callable
 from engine.calendar import SessionClock
 from engine.nsecore import IST
 
+from backend.exchange import catchup
 from backend.exchange.charges import leg_charges
 from backend.exchange.models import (
     Changes, ExchangeConfig, ExchangeState, Fill, Holding, Lot, Order, OrderRequest, OrderType,
@@ -33,6 +34,14 @@ def _share(total: float, done: int, take: int, whole: int) -> float:
 
 def _valid_qty(qty) -> bool:
     return isinstance(qty, int) and not isinstance(qty, bool) and 1 <= qty <= MAX_QTY
+
+
+def _hashable(x) -> bool:
+    try:
+        hash(x)
+    except TypeError:
+        return False
+    return True
 
 
 def _member(enum, value):
@@ -146,9 +155,10 @@ class Exchange:
         if not clock.is_open(now):
             return "Market closed", 0.0, None, None
         if entry_checks and product == Product.MIS:
-            if side == Side.BUY and not clock.mis_entries_allowed(now):
+            squared = now.date().isoformat() in st.squared_off_days
+            if side == Side.BUY and (squared or not clock.mis_entries_allowed(now)):
                 return "Intraday entries close at 15:00", 0.0, None, None
-            if side == Side.SELL and now >= clock.squareoff_at(now.date()):
+            if side == Side.SELL and (squared or now >= clock.squareoff_at(now.date())):
                 return "Intraday positions are being squared off", 0.0, None, None
         if self.is_stale(symbol, now):
             return "Price not live right now", 0.0, None, None
@@ -202,10 +212,26 @@ class Exchange:
 
     # Everything that can raise runs before the earlier-day close, so its changes are never lost.
 
+    # Date high-water mark: a public call stamped on a date before the latest call date seen is
+    # refused (the exchange has moved on). Calls on the same date may arrive in any order.
+    # catch_up is exempt: it replays the past by design.
+
+    def _before_mark(self, now: datetime) -> bool:
+        mark = self._state.latest_day
+        return mark is not None and now.date().isoformat() < mark
+
+    def _advance_mark(self, d: date) -> None:
+        day = d.isoformat()
+        if self._state.latest_day is None or day > self._state.latest_day:
+            self._state.latest_day = day
+
     def place(self, req: OrderRequest, now: datetime) -> Changes:
         now = self._require_aware(now)
-        if req.wallet_id not in self._state.wallets:
+        if not _hashable(req.wallet_id) or req.wallet_id not in self._state.wallets:
             raise ValueError(f"Unknown wallet {req.wallet_id}")
+        if self._before_mark(now):
+            return self._place(req, now)  # rejected "Market closed"
+        self._advance_mark(now.date())
         earlier = self._close_earlier_days(now)
         return self._place(req, now).merge(earlier)
 
@@ -224,7 +250,7 @@ class Exchange:
             reason, blocked, limit, trigger = "Invalid order", 0.0, None, None  # system-only ids
         elif st.wallets[req.wallet_id].user_id != req.user_id:
             reason, blocked, limit, trigger = "Not your wallet", 0.0, None, None
-        elif self._day_closed(now):
+        elif self._day_closed(now) or self._before_mark(now):
             reason, blocked, limit, trigger = "Market closed", 0.0, None, None
         else:
             reason, blocked, limit, trigger = self._validate(
@@ -273,8 +299,20 @@ class Exchange:
             return None, Changes(notes=["Order is not open"])
         return order, None
 
+    def _refuse_change(self, order_id, now: datetime) -> Changes | None:
+        """The early answer for cancel/modify that must not touch state, or None."""
+        if not _hashable(order_id):
+            return Changes(notes=["Order not found"])
+        if self._before_mark(now):
+            return Changes(notes=["Market closed"])
+        return None
+
     def cancel(self, order_id: str, user_id: str, now: datetime) -> Changes:
         now = self._require_aware(now)
+        refused = self._refuse_change(order_id, now)
+        if refused is not None:
+            return refused
+        self._advance_mark(now.date())
         earlier = self._close_earlier_days(now)
         return self._cancel(order_id, user_id, now).merge(earlier)
 
@@ -282,6 +320,8 @@ class Exchange:
         order, err = self._owned_open(order_id, user_id)
         if err is not None:
             return err
+        if self._day_closed(now):
+            return Changes(notes=["Market closed"])
         wallet = self._state.wallets[order.wallet_id]
         wallet.blocked_cash = round(wallet.blocked_cash - order.blocked_cash, 2)
         order.blocked_cash = 0.0
@@ -292,6 +332,10 @@ class Exchange:
     def modify(self, order_id: str, user_id: str, now: datetime, qty: int | None = None,
                limit_price: float | None = None, trigger_price: float | None = None) -> Changes:
         now = self._require_aware(now)
+        refused = self._refuse_change(order_id, now)
+        if refused is not None:
+            return refused
+        self._advance_mark(now.date())
         earlier = self._close_earlier_days(now)
         return self._modify(order_id, user_id, now, qty, limit_price,
                             trigger_price).merge(earlier)
@@ -336,11 +380,14 @@ class Exchange:
             return Changes()
         if not _valid_number(tick.ltp) or tick.ltp < step:
             return Changes()
+        if self._before_mark(at):
+            return Changes()  # the exchange has moved past that date
         last = st.last_ticks.get(tick.symbol)
         if last is not None and at < last.at:
             return Changes()
         if self._day_closed(at):
             return Changes()  # that day is already closed: the tick is ignored
+        self._advance_mark(at.date())
         changes = self._close_earlier_days(at)  # before the tick is stored or fills anything
         ltp = round(round(tick.ltp / step) * step, 2)  # snap an off-tick price to the nearest tick
         tick = PriceTick(tick.symbol, ltp, at)
@@ -399,14 +446,16 @@ class Exchange:
         order.reject_reason = reason
         return Changes(orders=[order], wallets=[wallet])
 
-    def _record_fill(self, order: Order, tick: PriceTick, price: float, charges: dict) -> Fill:
+    def _record_fill(self, order: Order, tick: PriceTick, price: float, charges: dict,
+                     source: str) -> Fill:
         order.status = Status.FILLED
         order.updated_at = tick.at
         return Fill(self._new_id("f"), order.id, order.user_id, order.wallet_id, order.symbol,
-                    order.side, order.product, order.qty, price, tick.ltp, tick.at, "live",
+                    order.side, order.product, order.qty, price, tick.ltp, tick.at, source,
                     charges)
 
-    def _fill_buy(self, order: Order, tick: PriceTick, price: float) -> Changes:
+    def _fill_buy(self, order: Order, tick: PriceTick, price: float,
+                  source: str = "live") -> Changes:
         wallet = self._state.wallets[order.wallet_id]
         charges = leg_charges(Side.BUY, order.qty, price, self._rates(order.product))
         cost = round(order.qty * price + charges["total"], 2)
@@ -423,11 +472,12 @@ class Exchange:
             cls = Position if order.product == Product.MIS else Holding
             held = book[key] = cls(order.wallet_id, order.user_id, order.symbol)
         held.lots.append(Lot(order.qty, price, charges["total"], tick.at))
-        fill = self._record_fill(order, tick, price, charges)
+        fill = self._record_fill(order, tick, price, charges, source)
         return Changes(orders=[order], fills=[fill], wallets=[wallet],
                        **self._book_changes(order.product, held))
 
-    def _fill_sell(self, order: Order, tick: PriceTick, price: float) -> Changes:
+    def _fill_sell(self, order: Order, tick: PriceTick, price: float,
+                   source: str = "live") -> Changes:
         wallet = self._state.wallets[order.wallet_id]
         book = self._book(order.product)
         key = (order.wallet_id, order.symbol)
@@ -437,7 +487,7 @@ class Exchange:
         charges = leg_charges(Side.SELL, order.qty, price, self._rates(order.product))
         sell_total = charges["total"]
         wallet.cash = round(wallet.cash + order.qty * price - sell_total, 2)
-        fill = self._record_fill(order, tick, price, charges)
+        fill = self._record_fill(order, tick, price, charges, source)
         trades, sold = [], 0
         while sold < order.qty:
             lot = held.lots[0]
@@ -458,6 +508,22 @@ class Exchange:
         return Changes(orders=[order], fills=[fill], wallets=[wallet], trades=trades,
                        **self._book_changes(order.product, held))
 
+    # ---- catch-up after downtime ---------------------------------------------------
+
+    def catch_up(self, symbol: str, bars: list, gap_start: datetime,
+                 gap_end: datetime) -> Changes:
+        """Replay 1-minute candles for `symbol` over [gap_start, gap_end) (see catchup.py).
+
+        Raises ValueError, before any state change, for naive times or an unknown symbol.
+        Exempt from the date high-water mark; advances it to the last processed bar's date.
+        """
+        gap_start, gap_end = self._require_aware(gap_start), self._require_aware(gap_end)
+        if not self._known_symbol(symbol):
+            raise ValueError(f"Symbol not in the playground list: {symbol!r}")
+        changes = catchup.run(self, symbol, bars, gap_start, gap_end)
+        self._earlier_checked_for = None  # state changed: rescan earlier days on the next call
+        return changes
+
     # ---- end of session ----------------------------------------------------------
 
     def on_time(self, now: datetime) -> Changes:
@@ -467,6 +533,9 @@ class Exchange:
         """
         now = self._require_aware(now)
         st, clock, d = self._state, self._clock, now.date()
+        if self._before_mark(now):
+            return Changes()  # the exchange has moved past that date
+        self._advance_mark(d)
         changes = self._close_earlier_days(now)
         if not clock.calendar_loaded(d):
             return changes.merge(Changes(notes=["Calendar not loaded"]))
@@ -533,12 +602,15 @@ class Exchange:
         st.orders[order.id] = order
         return order
 
-    def _square_off(self, now: datetime, d: date, keys: list) -> Changes:
-        """Cancel OPEN user MIS orders placed on or before `d`; queue a SELL for each position."""
+    def _square_off(self, now: datetime, d: date, keys: list,
+                    symbol: str | None = None) -> Changes:
+        """Cancel OPEN user MIS orders placed on or before `d` (only `symbol`'s, if given);
+        queue a SELL for each position in `keys`."""
         st, changes, day = self._state, Changes(), d.isoformat()
         for order in self._open_orders():
             if (order.product == Product.MIS and not order.square_off
-                    and order.placed_at.date() <= d):
+                    and order.placed_at.date() <= d
+                    and (symbol is None or order.symbol == symbol)):
                 changes = changes.merge(self._cancel_at_fill(
                     order, st.wallets[order.wallet_id], now, "MIS square-off"))
         for wallet_id, symbol in keys:

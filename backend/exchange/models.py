@@ -163,6 +163,8 @@ class ExchangeState:
     last_ticks: dict[str, PriceTick]
     squared_off_days: set[str]
     closed_days: set[str]
+    # The latest call date seen (ISO date). Public calls stamped before it are refused.
+    latest_day: str | None = None
 
     @classmethod
     def empty(cls) -> ExchangeState:
