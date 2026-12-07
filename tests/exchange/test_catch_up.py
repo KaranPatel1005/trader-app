@@ -593,15 +593,30 @@ def test_partly_seen_first_minute_not_replayed(setup, req):
 
 def test_minute_still_forming_at_gap_end_left_to_live_feed(setup, req):
     ex, w = setup()
-    o = ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3890.0), T0).orders[0]
-    gap_end = secs(ist(f"{DAY} 10:05"), 30)
+    ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3890.0), T0)
     bars = [bar("10:04", 3900, 3901, 3899, 3900), bar("10:05", 3890, 3890, 3880, 3885)]
-    ch = ex.catch_up_many({"TCS": bars}, GAP_START, gap_end)
-    assert ch.fills == [] and ch.notes == []
-    assert ex.state.last_ticks["TCS"].at == ist(f"{DAY} 10:05") <= gap_end
-    ch = ex.on_tick(PriceTick("TCS", 3885.0, secs(gap_end, 10)))
-    [f] = ch.fills
-    assert f.order_id == o.id and f.source == "live"
+    before = copy.deepcopy(ex.state)
+    with pytest.raises(ValueError, match="whole minute"):
+        ex.catch_up_many({"TCS": bars}, GAP_START, secs(ist(f"{DAY} 10:05"), 30))
+    assert ex.state == before
+    ch = ex.catch_up_many({"TCS": bars}, GAP_START, ist(f"{DAY} 10:05"))
+    assert ch.fills == [] and ex.state.last_ticks["TCS"].at == ist(f"{DAY} 10:05")
+    ch = ex.on_tick(PriceTick("TCS", 3885.0, secs(ist(f"{DAY} 10:05"), 10)))
+    assert ch.fills[0].source == "live"
+
+
+def test_gap_end_must_be_whole_minute(setup):
+    ex, w = setup(mis_qty=10)
+    before = copy.deepcopy(ex.state)
+    bars = [bar("10:05", 3900, 3901, 3899, 3900)]
+    for end in (secs(ist(f"{DAY} 10:30"), 1), ist(f"{DAY} 10:30") + dt.timedelta(microseconds=1),
+                ist(f"{DAY} 10:30").astimezone(dt.timezone.utc) + dt.timedelta(seconds=5)):
+        with pytest.raises(ValueError, match="whole minute"):
+            ex.catch_up_many({"TCS": bars}, GAP_START, end)
+        with pytest.raises(ValueError, match="whole minute"):
+            ex.catch_up("TCS", bars, GAP_START, end)
+        assert ex.state == before
+    ex.catch_up_many({"TCS": bars}, GAP_START, ist(f"{DAY} 10:30").astimezone(dt.timezone.utc))
 
 
 def test_sl_opening_beyond_limit_fills_at_limit_when_minute_returns(setup, req):
@@ -668,7 +683,7 @@ def test_mid_minute_split_replays_the_cut_minute_once(setup, req):
     bars = [bar("10:04", 3900, 3901, 3899, 3900), bar("10:05", 3895, 3895, 3885, 3890)]
     fills = []
     for cuts in ([(GAP_START, ist(f"{DAY} 10:30"))],
-                 [(GAP_START, secs(ist(f"{DAY} 10:05"), 28)),
+                 [(GAP_START, ist(f"{DAY} 10:05")),
                   (secs(ist(f"{DAY} 10:05"), 11), ist(f"{DAY} 10:30"))]):
         ex, w = setup()
         ex.place(req("c1", "TCS", "BUY", "CNC", "LIMIT", 1, limit=3890.0, wallet=w), T0)

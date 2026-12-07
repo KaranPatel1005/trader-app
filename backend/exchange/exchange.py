@@ -521,12 +521,19 @@ class Exchange:
         """Replay 1-minute candles of every symbol, merged by minute, over [gap_start, gap_end)
         (see catchup.py).
 
-        Raises ValueError, before any state change, for naive gap or bar times or a symbol
-        outside the universe. Exempt from the date high-water mark; advances it to the last
+        Raises ValueError, before any state change, for naive gap or bar times, a gap_end not
+        on a whole minute, or a symbol outside the universe (or a missing symbol the call must
+        close, see catchup.py). Exempt from the date high-water mark; advances it to the last
         processed bar's date.
+
+        Plan 3 contract: on startup, accept live ticks only from the next minute boundary B
+        after the feed connects, and catch up with gap_end = B, so no minute is half replayed
+        and half live. (A partly seen first minute is still the documented approximation.)
         """
         from backend.exchange import catchup  # catchup imports this module
         gap_start, gap_end = self._require_aware(gap_start), self._require_aware(gap_end)
+        if gap_end.second or gap_end.microsecond:
+            raise ValueError("gap_end must be on a whole minute")
         if not isinstance(bars_by_symbol, dict):
             raise ValueError("bars_by_symbol must be a dict of symbol -> bars")
         bars_by_symbol = {symbol: list(bars) for symbol, bars in bars_by_symbol.items()}
