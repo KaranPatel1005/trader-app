@@ -635,6 +635,12 @@ class Exchange:
         Plan 3 contract: on startup, accept live ticks only from the next minute boundary B
         after the feed connects, and catch up with gap_end = B, so no minute is half replayed
         and half live. (A partly seen first minute is still the documented approximation.)
+
+        Startup order: after a restart, call catch_up_many over the whole offline gap (from
+        the last saved moment to B, gap_end on a whole minute) BEFORE any on_time, place,
+        modify, cancel or on_tick. Any of those, stamped on a later day, closes the missed
+        day at its last live price first; catch-up then skips that day's candles as already
+        closed, and the missed 15:10 square-off is no longer priced from its candle.
         """
         from backend.exchange import catchup  # catchup imports this module
         gap_start, gap_end = self._require_aware(gap_start), self._require_aware(gap_end)
