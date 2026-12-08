@@ -6,6 +6,7 @@ import datetime as dt
 
 import pytest
 
+from backend.clock import ManualClock
 from backend.db import store
 from backend.db.database import ConnectionDatabase
 from backend.exchange import Status, state_to_dict
@@ -505,3 +506,67 @@ async def test_candles_cached_per_symbol(svc, clock, provider):
     await svc.candles("TCS", DAY)
     assert len(calls) == 3
     await refused(svc.candles("NOPE", DAY), 404, "Unknown symbol")
+
+
+# --- fix round 1 -------------------------------------------------------------------------------
+
+async def test_split_before_the_open_is_for_today(svc, clock, admin):
+    clock.set(ist("2026-12-14 08:00"))  # a Monday, before the open
+    await refused(svc.apply_split(admin, "TCS", "split", 2, 1, dt.date(2026, 12, 15)), 409,
+                  "Apply this on the evening before the ex-date")
+    out = await svc.apply_split(admin, "TCS", "split", 2, 1, dt.date(2026, 12, 14))
+    assert out["action"]["ex_date"] == dt.date(2026, 12, 14)
+
+
+async def test_long_catch_up_outage_replays_until_recovery(svc, conn, clock, provider, hub,
+                                                           learner):
+    order, _ = await svc.place(learner, limit_buy("c1", "TCS", 10, 3850.0))
+    clock.set(secs("2026-12-08 10:30", 20))
+    again = await restart(conn, clock, provider, hub)
+    set_fail(provider, True)
+    clock.set(secs("2026-12-08 10:31", 5))
+    assert await again.retry_catch_up() is False
+    set_fail(provider, False)
+    set_candles(provider, "TCS", DAY, [Bar(ist("2026-12-08 10:40"), 3860, 3860, 3840, 3850, 0)])
+    clock.set(secs("2026-12-08 10:45", 5))
+    assert await again.retry_catch_up() is True
+    assert again.live_from == ist("2026-12-08 10:45")
+    assert await one(conn, "select filled_at from fills where order_id=%s",
+                     order["id"]) == ist("2026-12-08 10:40")
+    await again.on_tick("TCS", 3900.0, secs("2026-12-08 10:44", 30))  # before live_from
+    assert again.exchange.state.last_ticks["TCS"].at == ist("2026-12-08 10:41")
+
+
+async def test_gap_start_is_ist_whatever_the_db_zone(conn, provider, hub):
+    clock = ManualClock(ist("2026-12-08 05:00"))  # 2026-12-07 23:30 UTC
+    await restart(conn, clock, provider, hub)  # first start saves the empty snapshot
+    await conn.execute("set local timezone = 'UTC'")
+    clock.set(secs("2026-12-08 10:30", 20))
+    again = await restart(conn, clock, provider, hub)
+    assert again._gap_start == ist("2026-12-08 05:00")
+    assert again._gap_start.utcoffset() == dt.timedelta(hours=5, minutes=30)
+    assert again._days(again._gap_start.date(), again.live_from.date()) == [DAY]
+
+
+async def test_reconfigure_applies_only_the_named_key(svc, conn, clock, provider, hub, admin,
+                                                      learner):
+    clock.set(secs("2026-12-08 10:30", 20))
+    again = await restart(conn, clock, provider, hub)
+    universe = again.settings.universe
+    sneaky = dataclasses.replace(again.settings, feed_enabled=False, universe=universe[:-1],
+                                 invite_days=3)
+    await again.reconfigure(sneaky, admin, "feed_enabled")
+    assert again.settings.feed_enabled is False
+    assert again.settings.universe == universe and again.settings.invite_days == 7
+    assert await one(conn, "select value from settings where key='universe'") == list(universe)
+
+
+async def test_remove_user_cancels_open_order_rows(svc, conn, clock, admin, learner):
+    order, _ = await svc.place(learner, limit_buy("c1", "TCS", 10, 3850.0))
+    clock.advance(5)
+    await svc.remove_user(learner, admin)
+    assert await one(conn, "select status from orders where id=%s", order["id"]) == "CANCELLED"
+    assert await one(conn, "select updated_at from orders where id=%s",
+                     order["id"]) == clock.now()
+    assert await one(conn, "select count(*) from orders where user_id=%s and status='OPEN'",
+                     learner) == 0

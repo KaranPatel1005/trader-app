@@ -9,6 +9,7 @@ Two clocks: `clock` (backend.clock) says what time it is now; `session` (engine.
 the trading days, the market hours and the intraday times.
 """
 import asyncio
+import dataclasses
 import datetime as dt
 import logging
 import math
@@ -228,7 +229,7 @@ class ExchangeService:
                 f" latest day {state.latest_day}); fix the clock or DEV_CLOCK_START")
         self._ex = self._build(state)
         self._last_saved = snap
-        self._gap_start = saved_at
+        self._gap_start = saved_at.astimezone(IST)  # the DB session's zone may differ
         self._live_from = now.replace(second=0, microsecond=0) + MINUTE
         self._catching_up = True
         await self.retry_catch_up()
@@ -254,12 +255,20 @@ class ExchangeService:
 
     async def retry_catch_up(self) -> bool:
         """Replay the offline gap from minute candles; True once caught up. Does nothing (False)
-        until 5 s after live_from, so the last minute of the gap is a finished candle."""
+        until 5 s after live_from, so the last minute of the gap is a finished candle.
+
+        Each attempt first moves live_from forward to the latest minute boundary at least 5 s
+        old: ticks were refused while catching up, so the candles must cover that time too
+        (after a long provider failure, the whole outage). Ticks before live_from stay ignored.
+        """
         if not self._catching_up:
             return True
         now = self._clock.now()
         if now < self._live_from + CATCH_UP_DELAY:
             return False
+        latest = (now - CATCH_UP_DELAY).replace(second=0, microsecond=0)
+        if latest > self._live_from:
+            self._live_from = latest
         gap_start, gap_end = self._gap_start, self._live_from
         symbols = self._catch_up_symbols()  # nothing changes the engine while catching up
         bars: dict[str, list] = {}
@@ -463,13 +472,6 @@ class ExchangeService:
 
     # ---- admin operations ---------------------------------------------------------------
 
-    def _next_trading_day(self, d: dt.date) -> dt.date | None:
-        for i in range(1, 32):
-            nxt = d + dt.timedelta(days=i)
-            if self._session.is_trading_day(nxt):
-                return nxt
-        return None
-
     def _split_leaves_price_below_tick(self, symbol: str, num: int, den: int) -> bool:
         st, tick = self._ex.state, self._ex._config.tick
         last = st.last_ticks.get(symbol)
@@ -490,7 +492,8 @@ class ExchangeService:
         async with self._lock:
             self._guard()
             now = self._clock.now()
-            if ex_date != self._next_trading_day(now.date()):
+            next_open = self._session.next_open(now)
+            if next_open is None or ex_date != next_open.date():  # the next session's date
                 raise Refused(409, "Apply this on the evening before the ex-date")
             if self._split_leaves_price_below_tick(symbol, num, den):
                 raise Refused(422, "This ratio would push the price below one tick")
@@ -520,6 +523,7 @@ class ExchangeService:
 
             async def deactivate(conn: AsyncConnection) -> None:
                 await store.deactivate_user(conn, user_id, now)
+                await store.cancel_open_orders(conn, user_id, now)
 
             async def audit(conn: AsyncConnection) -> None:
                 await store.audit(conn, actor, "user.remove", user_id,
@@ -538,6 +542,8 @@ class ExchangeService:
         async with self._lock:
             if key not in NON_ENGINE_KEYS:
                 self._guard()
+            # Only the named key changes; any other field of `new` is ignored.
+            new = dataclasses.replace(self._settings, **{key: getattr(new, key)})
             st = self._ex.state
             if key == "universe":
                 removed = set(self._settings.universe) - set(new.universe)

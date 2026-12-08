@@ -169,6 +169,12 @@ async def deactivate_user(conn: AsyncConnection, user_id: str, at: dt.datetime) 
                        " where user_id = %s and active", [at, user_id])
 
 
+async def cancel_open_orders(conn: AsyncConnection, user_id: str, at: dt.datetime) -> None:
+    """Mark every OPEN order row of the user CANCELLED (the engine dropped them on remove)."""
+    await conn.execute("update orders set status = 'CANCELLED', blocked_cash = 0,"
+                       " updated_at = %s where user_id = %s and status = 'OPEN'", [at, user_id])
+
+
 # --- admin and housekeeping writes --------------------------------------------------------------
 
 async def save_setting(conn: AsyncConnection, key: str, value, actor: str | None,
