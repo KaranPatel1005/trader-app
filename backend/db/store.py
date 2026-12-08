@@ -141,8 +141,9 @@ async def get_profile(conn: AsyncConnection, user_id: str) -> User | None:
 
 
 async def set_disclaimer(conn: AsyncConnection, user_id: str, at: dt.datetime) -> None:
-    await conn.execute("update profiles set disclaimer_accepted_at = %s where id = %s",
-                       [at, user_id])
+    """Record the first acceptance only: a repeat call keeps the first time."""
+    await conn.execute("update profiles set disclaimer_accepted_at = %s"
+                       " where id = %s and disclaimer_accepted_at is null", [at, user_id])
     await conn.execute("update invites set accepted_at = %s"
                        " where user_id = %s and accepted_at is null", [at, user_id])
 
