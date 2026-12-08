@@ -54,6 +54,6 @@ async def current_user(request: Request) -> User:
 
 
 async def require_admin(user: User = Depends(current_user)) -> User:
-    if user.role != "admin":
+    if user.role != "super_admin":
         raise HTTPException(403, "Admins only")
     return user

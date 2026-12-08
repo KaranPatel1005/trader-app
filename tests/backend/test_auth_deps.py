@@ -9,8 +9,10 @@ from backend.auth.deps import User, current_user, require_admin
 USERS = {
     "learner": User(id="learner", email="l@example.com", name="Lena", role="learner",
                     disabled=False, disclaimer_accepted_at=None),
-    "admin": User(id="admin", email="a@example.com", name="Ada", role="admin", disabled=False,
+    "admin": User(id="admin", email="a@example.com", name="Ada", role="super_admin", disabled=False,
                   disclaimer_accepted_at=dt.datetime(2026, 12, 8, 4, 30, tzinfo=dt.UTC)),
+    **{f"role-{r}": User(id=f"role-{r}", email=None, name=None, role=r, disabled=False,
+                          disclaimer_accepted_at=None) for r in ("admin", "Super_Admin", "")},
     "disabled": User(id="disabled", email="d@example.com", name="Dee", role="learner",
                      disabled=True, disclaimer_accepted_at=None),
 }
@@ -100,3 +102,9 @@ def test_admin_no_token_401(client):
 def test_admin_ok(client, token_for):
     r = client.get("/admin", headers=token_for("admin"))
     assert r.status_code == 200 and r.json() == {"id": "admin"}
+
+
+@pytest.mark.parametrize("sub", ["role-admin", "role-Super_Admin", "role-"])
+def test_other_roles_not_admin(client, token_for, sub):
+    r = client.get("/admin", headers=token_for(sub))
+    assert r.status_code == 403 and r.json()["detail"] == "Admins only"
