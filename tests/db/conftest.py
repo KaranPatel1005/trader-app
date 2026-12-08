@@ -3,7 +3,8 @@
 Reads only TEST_DATABASE_URL and DATABASE_URL (environment first, else just those two lines of
 .env); never builds Settings from .env and never prints either URL. Everything a test does is
 rolled back: `db_conn` holds one outer transaction for the whole session (migrations applied
-inside it), and `conn` wraps each test in a savepoint. Shared helpers live in helpers.py.
+inside it), and `conn` wraps each test in a savepoint. Shared helpers live in helpers.py; the
+ExchangeService fixtures (clock, hub, provider, svc, learner, admin) are at the end.
 """
 import os
 from pathlib import Path
@@ -13,7 +14,13 @@ import pytest
 import pytest_asyncio
 from psycopg import sql
 
+from backend.clock import ManualClock
+from backend.db import store
+from backend.db.database import ConnectionDatabase
 from backend.db.migrate import apply_migrations
+from backend.service import ExchangeService
+from tests.db.helpers import RecordingHub, ScriptedProvider, failing_db, make_user
+from tests.helpers import ist
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -78,3 +85,48 @@ async def db_conn():
 async def conn(db_conn):
     async with db_conn.transaction(force_rollback=True):
         yield db_conn
+
+
+# --- ExchangeService fixtures (Tasks 9-13) ------------------------------------------------------
+
+START_PRICES = {"TCS": 3900.0, "INFY": 1500.0, "HAL": 4000.0}
+
+
+@pytest.fixture
+def clock():
+    return ManualClock(ist("2026-12-08 10:00"))
+
+
+@pytest.fixture
+def hub():
+    return RecordingHub()
+
+
+@pytest.fixture
+def provider():
+    return ScriptedProvider(ltp=START_PRICES)
+
+
+@pytest_asyncio.fixture
+async def svc(conn, clock, provider, hub):
+    """A started service on an empty database, which has ticked TCS, INFY and HAL at the clock
+    time. Its database is failing_db(...): arm_db_failure(svc) makes the next write fail."""
+    service = ExchangeService(failing_db(ConnectionDatabase(conn)), clock, provider, hub)
+    await service.start()
+    for symbol, ltp in START_PRICES.items():
+        await service.on_tick(symbol, ltp, clock.now())
+    return service
+
+
+@pytest_asyncio.fixture
+async def learner(conn, svc, clock):
+    """A learner with the disclaimer accepted and a ₹1,00,000 wallet."""
+    uid = await make_user(conn, "learner@x.test")
+    await store.set_disclaimer(conn, uid, clock.now())
+    await svc.open_wallet(uid, 100000)
+    return uid
+
+
+@pytest_asyncio.fixture
+async def admin(conn):
+    return await make_user(conn, "admin@x.test", role="super_admin", name="Admin")
