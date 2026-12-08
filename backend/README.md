@@ -15,6 +15,8 @@ commit; if one leaks, rotate it in the Supabase dashboard.
 - `WEB_ORIGIN`: the website's address, e.g. `http://localhost:3000`.
 - Optional: `PUBLIC_URL` (the backend's public address, recorded at startup) and
   `DEV_CLOCK_START` (see below).
+- Optional: `FEED` (`fake` by default; `groww` for real prices, see section 7) and `LOG_DIR`
+  (default `~/Library/Logs/TraderApp`).
 
 ## 2. Supabase dashboard settings
 
@@ -54,7 +56,9 @@ to re-issue a fresh link for the same pending invite.
 uv run python -m backend.main
 ```
 
-Serves on `http://127.0.0.1:8000`; `GET /health` shows the database, catch-up and feed state.
+Serves on `http://127.0.0.1:8000`. The public `GET /health` returns only `status`, `db`,
+`catching_up`, `delayed`, `provider` and `calendar_warning`; the full feed state (login, live
+feed, request counts) is admin-only at `GET /admin/feed`.
 Startup refuses to run without `DATABASE_URL`, `SUPABASE_URL` and `SUPABASE_SECRET_KEY`. After a
 restart the exchange first catches up on the minutes it missed (from minute candles) and refuses
 orders until it has; the feed loop retries that every 60 s while the feed is switched on.
@@ -66,6 +70,137 @@ orders until it has; the feed loop retries that every 60 s while the feed is swi
 times, so later real starts either refuse (the real clock is before the saved state) or replay a
 false gap; use a scratch database, never the real one. It also turns on the API docs
 (`/docs`, `/redoc`, `/openapi.json`), which are off otherwise.
+
+## 6. Deploy checkout (owner, once)
+
+macOS privacy protection blocks launchd agents from reading `~/Desktop`, `~/Documents` and
+`~/Downloads`, so the installed services run from a separate checkout, `~/TraderApp`.
+Development and the tests stay in `~/Desktop/Trader-App`; the installer refuses a checkout
+under those three folders.
+
+```sh
+git clone ~/Desktop/Trader-App ~/TraderApp
+cd ~/TraderApp && uv sync --frozen
+```
+
+- Copy `.env` across **yourself** (`~/Desktop/Trader-App/.env` to `~/TraderApp/.env`); it is
+  gitignored, so the clone does not carry it.
+- Run the migrations (section 3) and the services (section 9) from `~/TraderApp`.
+- To update later:
+
+  ```sh
+  git -C ~/TraderApp pull
+  launchctl kickstart -k gui/$(id -u)/com.traderapp.backend
+  ```
+
+## 7. Groww (owner, once)
+
+These steps follow spec §16. No secret ever goes into a chat, a file or a command line.
+
+1. Subscribe to Groww's live-data plan.
+2. On Groww's Trade API page, generate the **TOTP token** and the **TOTP secret**.
+3. Store each one in the macOS Keychain:
+
+   ```sh
+   security add-generic-password -U -s trader-app.groww -a totp_token -w
+   security add-generic-password -U -s trader-app.groww -a totp_secret -w
+   ```
+
+   With `-w` given last and no value, `security` prompts for it, so the secret never sits in
+   your shell history.
+4. Check it is there (no `-w`, so this prints metadata only, never the value):
+
+   ```sh
+   security find-generic-password -s trader-app.groww -a totp_token
+   security find-generic-password -s trader-app.groww -a totp_secret
+   ```
+
+5. Set `FEED=groww` in `~/TraderApp/.env`. `DEV_CLOCK_START` must be unset: the settings refuse
+   the pair, and the installer refuses `DEV_CLOCK_START`.
+
+Notes:
+
+- **A rejected token.** When Groww rejects the access token (error code `401`, `403` or
+  `GA005`), or after 3 Groww errors in a row, the backend drops the token and tries a new login
+  on the 5-minute retry schedule. If logins keep failing, regenerate the TOTP pair on Groww and
+  store both again with the commands in step 3 (`-U` replaces the old items).
+- **If the Mac is ever suspected compromised:** revoke the TOTP pair on Groww **first**, then
+  remove the Keychain items:
+
+  ```sh
+  security delete-generic-password -s trader-app.groww -a totp_token
+  security delete-generic-password -s trader-app.groww -a totp_secret
+  ```
+
+- Any program running as your user can read these two items without a prompt. Lock the Mac when
+  you are away. If Groww offers IP restriction or a data-only scope, turn it on (spec §7).
+- The admin feed switch (`feed_enabled`) stops every use of the Groww key at once, with no
+  restart.
+
+## 8. What happens each day
+
+Times are IST, on NSE trading days.
+
+- **08:25** the backend starts keep-awake (`caffeinate`), so the Mac does not sleep.
+- **08:45** the backend logs in to Groww. On failure it retries every 5 minutes, and the admin
+  feed screen shows "Price feed not logged in".
+- **09:15-15:30** the live feed runs, with batch-LTP polling as the fallback. "Prices delayed"
+  means no price has arrived for 60 s.
+- **15:45** the day saver stores each traded symbol's minutes.
+- **16:00** the Mac is allowed to sleep again (up to 16:30 if the day saver is still busy).
+
+Keep-awake only stops a Mac that is awake from sleeping:
+
+- To wake a sleeping Mac, set `sudo pmset repeat wake MTWRF 08:30:00` (optional). The rule is
+  "wake time ≥ 08:25", so the wake lands inside the keep-awake window.
+- A closed lid on battery still sleeps.
+- The Mac must stay logged in. launchd agents start at login, and FileVault rules out automatic
+  login, so after a reboot log in before 08:25.
+
+## 9. Services
+
+Two launchd agents run as you: `com.traderapp.backend` (the server, from `~/TraderApp`) and
+`com.traderapp.tunnel` (a Cloudflare quick tunnel to `127.0.0.1:8000`). Both restart if they
+exit.
+
+```sh
+brew install cloudflared                                  # once
+cd ~/TraderApp
+uv run python ops/install_services.py --dry-run           # prints both plists, changes nothing
+uv run python ops/install_services.py                     # installs and starts both
+launchctl kickstart -k gui/$(id -u)/com.traderapp.backend  # restart the backend
+uv run python ops/install_services.py --uninstall         # stops both and removes the plists
+```
+
+- The installer writes `~/Library/LaunchAgents/com.traderapp.*.plist`, loads them, and prints each
+  agent's state line. It fails loudly if an agent does not load. It prints no setting except
+  `LOG_DIR`; the plists hold no secrets.
+- **Logs** are in `LOG_DIR` (default `~/Library/Logs/TraderApp`), outside the repo:
+  - `backend.log`: rotated at midnight, 14 days kept, with tokens and keys redacted.
+  - `launchd-backend.log` and `tunnel.log` (the agents' raw output): copied to a dated file and
+    emptied once a day, 7 days kept.
+- **Shutdown waits.** On stop the backend gives its other jobs 2 s, and the feed loop up to 10 s
+  in all to finish its step. It never cuts a step short: if the step is still running then, the
+  shutdown save is skipped, so the last saved state stays consistent. It then saves and closes
+  the database. The backend plist's `ExitTimeOut` is 20 s, so launchd waits that long before
+  killing it.
+
+## 10. Public address
+
+Every tunnel restart gets a new `*.trycloudflare.com` address. The backend reads it from the
+tunnel's local metrics (`127.0.0.1:20241`) and writes `https://<name>.trycloudflare.com` to
+`backend_endpoint` within 30 s, where the web app picks it up. `WEB_ORIGIN` must be the Vercel
+site's address. With `PUBLIC_URL` set (a later named tunnel), that is written once at startup
+instead.
+
+## 11. First live check
+
+The manual smoke test for the first trading day:
+
+- After 09:16, `GET /health` shows `provider = "groww"` and `delayed = false`.
+- The admin feed screen (`GET /admin/feed`) shows `login.logged_in = true` and
+  `live.connected = true`, and `requests_last_minute` stays under 250.
+- After 15:50, a `stock_days` row exists for each traded symbol.
 
 ## Future migrations
 
