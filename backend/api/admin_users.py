@@ -10,6 +10,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, Field, field_validator
 
 from backend.api.me import AmountIn
@@ -58,8 +59,10 @@ async def create_invite(db: Database, admin, *, email: str, name: str, role: str
                         actor: str | None, now: dt.datetime, days: int,
                         redirect_to: str) -> tuple[dict, InviteLink]:
     """Ask Supabase for an invite link, then write the invite, the profile and the audit row in
-    one transaction. A pending invite for the email is refused before Supabase is asked. If the
-    transaction fails, the auth user Supabase just made is deleted before the error goes on."""
+    one transaction. A pending invite for the email is refused before Supabase is asked, and a
+    pending invite committed meanwhile (a double submit) is refused too. If the transaction
+    fails, the auth user Supabase returned is deleted, unless a committed invite or profile
+    refers to it; the original error always goes on."""
     async with db.connection() as conn:
         if await store.open_invite_exists(conn, email):
             raise AdminError(409, PENDING)
@@ -71,12 +74,39 @@ async def create_invite(db: Database, admin, *, email: str, name: str, role: str
             await store.upsert_invited_profile(conn, link.user_id, name, email, role, actor)
             await store.audit(conn, actor, "invite.create", row["id"],
                               {"email": email, "name": name, "invite_id": row["id"]})
+    except UniqueViolation:
+        raise AdminError(409, PENDING) from None
     except Exception:
-        try:
-            await admin.delete_user(link.user_id)
-        except AdminError:
-            log.error("could not delete the auth user of a failed invite")
+        await _delete_unreferenced(db, admin, link.user_id)
         raise
+    return row, link
+
+
+async def _delete_unreferenced(db: Database, admin, user_id: str) -> None:
+    """Delete an auth user made for a failed invite, if nothing committed refers to it. Any
+    error here is logged (type only) and swallowed, so it never hides the original one."""
+    try:
+        async with db.connection() as conn:
+            if await store.auth_user_referenced(conn, user_id):
+                return
+        await admin.delete_user(user_id)
+    except Exception as e:
+        log.error("could not clean up the auth user of a failed invite: %s", type(e).__name__)
+
+
+async def reissue_link(db: Database, admin, row: dict, *, actor: str | None, redirect_to: str,
+                       expires_at: dt.datetime | None = None) -> tuple[dict, InviteLink]:
+    """A fresh link for an open invite, with an audit row. If Supabase returns a different
+    user, the invite follows it and that user gets the invited profile; expires_at is moved
+    only when given."""
+    link = await admin.generate_invite(row["email"], row["name"], redirect_to)
+    async with db.transaction() as conn:
+        if link.user_id != row["user_id"]:
+            await store.upsert_invited_profile(conn, link.user_id, row["name"], row["email"],
+                                               row["role"], row["created_by"])
+        row = await store.update_invite_link(conn, row["id"], link.user_id, expires_at)
+        await store.audit(conn, actor, "invite.link", row["id"],
+                          {"email": row["email"], "name": row["name"], "invite_id": row["id"]})
     return row, link
 
 
@@ -131,11 +161,8 @@ async def fresh_link(invite_id: uuid.UUID, request: Request,
     if (row["revoked"] or row["accepted_at"] is not None
             or row["expires_at"] <= state.service.clock.now()):
         raise HTTPException(409, NO_LONGER_VALID)
-    link = await state.admin.generate_invite(row["email"], row["name"],
-                                             welcome_url(state.settings.web_origin))
-    async with state.db.transaction() as conn:
-        await store.audit(conn, user.id, "invite.link", row["id"],
-                          {"email": row["email"], "name": row["name"], "invite_id": row["id"]})
+    _, link = await reissue_link(state.db, state.admin, row, actor=user.id,
+                                 redirect_to=welcome_url(state.settings.web_origin))
     return {"link": link.action_link}
 
 
@@ -191,21 +218,32 @@ async def user_detail(user_id: uuid.UUID, request: Request,
                 "lesson_progress": await store.lesson_progress(conn, uid)}
 
 
-async def _set_disabled(request: Request, user: User, user_id: uuid.UUID,
-                        disabled: bool) -> dict:
-    """Record the change (with its audit row), close the user's sockets when disabling, then
-    ban or unban at Supabase. A Supabase failure answers 502; repeating the call is safe."""
-    _not_self(user, user_id)
-    state = request.app.state
-    uid = (await _profile_or_404(state.db, user_id))["id"]
+async def _record_disabled(state, actor: str, uid: str, disabled: bool,
+                           revoke_invites: bool = False) -> dict:
+    """Set the flag with its audit row (and, when asked, revoke the user's open invites with
+    theirs) in one transaction; close the user's sockets when disabling; then ban or unban at
+    Supabase. A Supabase failure answers 502 with the flag already set; repeating is safe."""
     async with state.db.transaction() as conn:
         await store.set_disabled(conn, uid, disabled)
-        await store.audit(conn, user.id, "user.disable" if disabled else "user.enable", uid, {})
+        await store.audit(conn, actor, "user.disable" if disabled else "user.enable", uid, {})
+        if revoke_invites:
+            for row in await store.revoke_user_invites(conn, uid):
+                await store.audit(conn, actor, "invite.revoke", row["id"],
+                                  {"email": row["email"], "name": row["name"],
+                                   "invite_id": row["id"]})
         profile = await store.profile_row(conn, uid)
     if disabled:
         await state.hub.disconnect_user(uid, 4403, "Account disabled")
     await state.admin.set_banned(uid, disabled)
     return profile
+
+
+async def _set_disabled(request: Request, user: User, user_id: uuid.UUID,
+                        disabled: bool) -> dict:
+    _not_self(user, user_id)
+    state = request.app.state
+    uid = (await _profile_or_404(state.db, user_id))["id"]
+    return await _record_disabled(state, user.id, uid, disabled)
 
 
 @router.post("/users/{user_id}/disable")
@@ -223,12 +261,14 @@ async def enable(user_id: uuid.UUID, request: Request,
 @router.delete("/users/{user_id}")
 async def remove(user_id: uuid.UUID, request: Request,
                  user: User = Depends(require_admin)) -> dict:
-    """Remove the user from the engine (wallets archived, open orders cancelled, audited), then
-    delete the auth user, which deletes their rows. If Supabase fails after the engine removal
-    the answer is 502, and repeating the delete is safe."""
+    """First disable the user, revoke their open invites and ban them at Supabase, so they
+    cannot sign in again whatever fails later. Then remove them from the engine (wallets
+    archived, open orders cancelled, audited) and delete the auth user, which deletes their
+    rows. A Supabase failure answers 502 and repeating the delete is safe."""
     _not_self(user, user_id)
     state = request.app.state
     uid = (await _profile_or_404(state.db, user_id))["id"]
+    await _record_disabled(state, user.id, uid, True, revoke_invites=True)
     removed = await state.service.remove_user(uid, actor=user.id)
     await state.admin.delete_user(uid)
     return {"removed": True, "wallets_removed": removed}

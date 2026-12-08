@@ -259,6 +259,32 @@ async def revoke_invite(conn: AsyncConnection, invite_id: str) -> dict | None:
                       [invite_id])
 
 
+async def update_invite_link(conn: AsyncConnection, invite_id: str, user_id: str,
+                             expires_at: dt.datetime | None) -> dict:
+    return await _one(
+        conn, "update invites set user_id = %s, expires_at = coalesce(%s, expires_at)"
+              " where id = %s returning *", [user_id, expires_at, invite_id])
+
+
+async def revoke_user_invites(conn: AsyncConnection, user_id: str) -> list[dict]:
+    """Revoke every open invite of the user; return the revoked rows."""
+    return await _all(conn, f"update invites set revoked = true where user_id = %s"
+                            f" and {_OPEN_INVITE} returning *", [user_id])
+
+
+async def open_invite_for(conn: AsyncConnection, email: str, role: str) -> dict | None:
+    return await _one(conn, f"select * from invites where lower(email) = lower(%s)"
+                            f" and role = %s and {_OPEN_INVITE}", [email, role])
+
+
+async def auth_user_referenced(conn: AsyncConnection, user_id: str) -> bool:
+    """Whether a committed invite or profile refers to the auth user."""
+    cur = await conn.execute(
+        "select exists (select 1 from invites where user_id = %s)"
+        " or exists (select 1 from profiles where id = %s)", [user_id, user_id])
+    return (await cur.fetchone())[0]
+
+
 async def super_admin_exists(conn: AsyncConnection) -> bool:
     cur = await conn.execute("select exists (select 1 from profiles where role = 'super_admin')")
     return (await cur.fetchone())[0]

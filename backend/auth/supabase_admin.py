@@ -87,7 +87,11 @@ class SupabaseAdmin:
         except (ValueError, KeyError, TypeError):
             log.warning("supabase admin generate_link: unexpected response shape")
             raise AdminError(502, FAILED) from None
-        if not (isinstance(user_id, str) and isinstance(link, str) and user_id and link):
+        try:
+            user_id = str(uuid.UUID(user_id))
+        except (ValueError, TypeError, AttributeError):
+            user_id = None
+        if user_id is None or not (isinstance(link, str) and link):
             log.warning("supabase admin generate_link: unexpected response shape")
             raise AdminError(502, FAILED)
         return InviteLink(user_id, link)

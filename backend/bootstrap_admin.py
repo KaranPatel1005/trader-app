@@ -3,7 +3,8 @@
     uv run python -m backend.bootstrap_admin --email E --name N [--redirect-to URL] [--again]
 
 Prints only the invite link and its expiry. Refuses while a super_admin profile exists, unless
---again is passed.
+--again is passed. With --again, an open super_admin invite for the same email gets a fresh link
+(and a new expiry) instead of a second invite, so a lapsed first link never locks the owner out.
 """
 import argparse
 import asyncio
@@ -12,7 +13,7 @@ import sys
 
 from pydantic import ValidationError
 
-from backend.api.admin_users import InviteIn, create_invite, welcome_url
+from backend.api.admin_users import InviteIn, create_invite, reissue_link, welcome_url
 from backend.auth.supabase_admin import AdminError, SupabaseAdmin
 from backend.db import store
 from backend.db.database import Database, PoolDatabase
@@ -30,13 +31,20 @@ async def run(db: Database, admin, *, email: str, name: str, redirect_to: str, a
     async with db.transaction() as conn:
         exists = await store.super_admin_exists(conn)
         days = (await load_settings(conn)).invite_days
-    if exists and not again:
-        print("A super_admin already exists; pass --again to invite another", file=sys.stderr)
-        return 1
+        pending = await store.open_invite_for(conn, body.email, "super_admin")
     try:
-        row, link = await create_invite(db, admin, email=body.email, name=body.name,
-                                        role="super_admin", actor=None, now=now, days=days,
-                                        redirect_to=redirect_to)
+        if again and pending is not None:
+            row, link = await reissue_link(db, admin, pending, actor=None,
+                                           redirect_to=redirect_to,
+                                           expires_at=now + dt.timedelta(days=days))
+        elif exists and not again:
+            print("A super_admin already exists; pass --again to invite another, or to get a"
+                  " fresh link for a pending super_admin invite", file=sys.stderr)
+            return 1
+        else:
+            row, link = await create_invite(db, admin, email=body.email, name=body.name,
+                                            role="super_admin", actor=None, now=now, days=days,
+                                            redirect_to=redirect_to)
     except AdminError as e:
         print(e.message, file=sys.stderr)
         return 1

@@ -26,10 +26,11 @@ async def test_generate_invite_sends_secret_as_apikey_only():
         seen.update(req.headers)
         seen["url"] = str(req.url)
         seen["body"] = json.loads(req.content)
-        return httpx2.Response(200, json={"id": "u-1", "action_link": "https://x/verify?t=1"})
+        return httpx2.Response(200, json={"id": UID.upper(),
+                                          "action_link": "https://x/verify?t=1"})
 
     link = await make(handler).generate_invite("a@x.test", "A", "https://web.test/welcome")
-    assert link == InviteLink("u-1", "https://x/verify?t=1")
+    assert link == InviteLink(UID, "https://x/verify?t=1")  # the id comes back normalised
     assert seen["apikey"] == KEY and "authorization" not in seen
     assert seen["url"] == f"{BASE}/auth/v1/admin/generate_link"
     assert seen["body"] == {"type": "invite", "email": "a@x.test", "data": {"name": "A"},
@@ -41,7 +42,7 @@ async def test_client_default_authorization_header_is_not_sent():
 
     def handler(req):
         seen.update(req.headers)
-        return httpx2.Response(200, json={"id": "u-1", "action_link": "https://x/v"})
+        return httpx2.Response(200, json={"id": UID, "action_link": "https://x/v"})
 
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler),
                                 headers={"Authorization": f"Bearer {KEY}"})
@@ -113,6 +114,16 @@ async def test_malformed_success_body_is_502():
     with pytest.raises(AdminError) as e:
         await make(handler).generate_invite("a@x.test", "A", None)
     assert e.value.status == 502
+
+
+@pytest.mark.parametrize("bad_id", ["u-1", "../users", 5, None, ""])
+async def test_generate_invite_id_must_be_a_uuid(bad_id):
+    def handler(req):
+        return httpx2.Response(200, json={"id": bad_id, "action_link": "https://x/v"})
+
+    with pytest.raises(AdminError) as e:
+        await make(handler).generate_invite("a@x.test", "A", None)
+    assert (e.value.status, e.value.message) == (502, "Supabase admin call failed")
 
 
 async def test_delete_404_is_ok():

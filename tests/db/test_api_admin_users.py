@@ -35,15 +35,20 @@ class TokenIsUserId:
 
 class FakeAdmin:
     """Stands in for SupabaseAdmin: generate_invite inserts (or reuses) an auth.users row,
-    delete_user deletes it, set_banned records the call. `fail` makes every call raise it."""
+    delete_user deletes it, set_banned records the call. `fail` makes every call raise it, or
+    only the calls named in `fail_only` when that is set. `on_generate(uid)` runs just before
+    generate_invite returns (to simulate a concurrent request)."""
 
     def __init__(self, conn):
         self.conn = conn
         self.calls: list[tuple] = []
         self.fail: Exception | None = None
+        self.fail_only: set[str] | None = None
+        self.on_generate = None
 
     def _check(self) -> None:
-        if self.fail is not None:
+        if self.fail is not None and (self.fail_only is None
+                                      or self.calls[-1][0] in self.fail_only):
             raise self.fail
 
     async def generate_invite(self, email, name, redirect_to):
@@ -55,6 +60,8 @@ class FakeAdmin:
             await self.conn.execute(
                 "insert into auth.users (id, aud, role, email, created_at, updated_at)"
                 " values (%s, 'authenticated', 'authenticated', %s, now(), now())", [uid, email])
+        if self.on_generate is not None:
+            await self.on_generate(uid)
         return InviteLink(uid, f"https://p.supabase.co/auth/v1/verify?token=tok-{uid}")
 
     async def delete_user(self, user_id):
@@ -176,6 +183,34 @@ async def test_invite_db_failure_deletes_created_user(api, conn, boss, fake, svc
     assert fake.calls[1][0] == "delete_user"
     assert await one(conn, "select count(*) from auth.users where email = 'fail@x.test'") == 0
     assert await one(conn, "select count(*) from profiles where email = 'fail@x.test'") == 0
+
+
+async def test_double_submitted_invite_409_keeps_the_first_user(api, conn, boss, admin, fake):
+    async def first_request_commits(uid):  # the other request wins the race meanwhile
+        await conn.execute(
+            "insert into invites (email, name, user_id, created_by, expires_at)"
+            " values ('race@x.test', 'Race', %s, %s, now() + interval '7 days')", [uid, admin])
+
+    fake.on_generate = first_request_commits
+    r = await invite(api, boss, "race@x.test", "Race")
+    assert (r.status_code, r.json()) == (409, {"detail": "An invite for this email is already"
+                                                         " pending"})
+    assert not any(c[0] == "delete_user" for c in fake.calls)
+    assert await one(conn, "select count(*) from auth.users where email = 'race@x.test'") == 1
+    assert await one(conn, "select count(*) from invites where email = 'race@x.test'") == 1
+
+
+async def test_failed_cleanup_does_not_mask_the_original_error(api, conn, boss, fake, caplog):
+    await conn.execute("create function public.test_boom() returns trigger language plpgsql"
+                       " as $$ begin raise exception 'boom'; end $$")
+    await conn.execute("create trigger test_boom before insert on invites"
+                       " for each row execute function public.test_boom()")
+    fake.fail, fake.fail_only = RuntimeError("cleanup broke"), {"delete_user"}
+    r = await invite(api, boss, "mask@x.test")
+    assert (r.status_code, r.json()) == (500, {"detail": "Internal error"})
+    assert fake.calls[-1][0] == "delete_user"
+    assert "unhandled error on POST /admin/invites: RaiseException" in caplog.text
+    assert "could not clean up the auth user of a failed invite: RuntimeError" in caplog.text
 
 
 async def test_non_uuid_path_id_422(api, boss):
@@ -360,12 +395,14 @@ async def test_delete_user_removes_from_engine_and_db(api, conn, boss, admin, le
     order = {"client_order_id": "c-1", "symbol": "TCS", "side": "BUY", "product": "MIS",
              "type": "LIMIT", "qty": 1, "limit_price": 3800.0}
     await svc.place(learner, order)
-    fake.fail = AdminError(502, "Supabase admin call failed")
+    fake.fail, fake.fail_only = AdminError(502, "Supabase admin call failed"), {"delete_user"}
     r = await api.delete(f"/admin/users/{learner}", headers=boss)
     assert (r.status_code, r.json()) == (502, {"detail": "Supabase admin call failed"})
+    assert fake.calls[0] == ("set_banned", learner, True)  # banned before anything else
     assert svc._wallet_of(learner) is None  # the engine removal already happened
     assert await one(conn, "select status from orders where user_id = %s", learner) == \
         "CANCELLED"
+    assert (await store.get_profile(conn, learner)).disabled is True  # cannot sign in again
 
     fake.fail = None
     r = await api.delete(f"/admin/users/{learner}", headers=boss)
@@ -377,6 +414,29 @@ async def test_delete_user_removes_from_engine_and_db(api, conn, boss, admin, le
     assert [a for a, _, _ in await audits(conn, "user.remove")] == [admin, admin]
     r = await api.delete(f"/admin/users/{learner}", headers=boss)
     assert (r.status_code, r.json()) == (404, {"detail": "User not found"})
+
+
+async def test_delete_user_ban_failure_leaves_user_disabled_in_engine(api, conn, boss, learner,
+                                                                      svc, fake):
+    fake.fail = AdminError(502, "Supabase admin call failed")
+    r = await api.delete(f"/admin/users/{learner}", headers=boss)
+    assert r.status_code == 502
+    assert (await store.get_profile(conn, learner)).disabled is True
+    assert svc._wallet_of(learner) is not None  # nothing removed yet; a repeat finishes it
+    fake.fail = None
+    assert (await api.delete(f"/admin/users/{learner}", headers=boss)).status_code == 200
+    assert svc._wallet_of(learner) is None
+
+
+async def test_delete_user_revokes_their_open_invites(api, conn, boss, admin, fake):
+    inv = (await invite(api, boss, "invited@x.test")).json()["invite"]
+    r = await api.delete(f"/admin/users/{inv['user_id']}", headers=boss)
+    assert r.status_code == 200
+    cur = await conn.execute("select revoked, user_id from invites where id = %s", [inv["id"]])
+    assert await cur.fetchone() == (True, None)
+    [(actor, target, details)] = await audits(conn, "invite.revoke")
+    assert (actor, target, details["email"]) == (admin, inv["id"], "invited@x.test")
+    assert (await invite(api, boss, "invited@x.test")).status_code == 201  # not blocked
 
 
 async def test_admin_resets_wallet_for_user_with_audit(api, conn, boss, admin, learner):
@@ -420,3 +480,36 @@ async def test_bootstrap_refuses_when_super_admin_exists(conn, fake, clock, admi
     code = await bootstrap(db, fake, email="two@x.test", name="Two",
                            redirect_to="https://web.test/welcome", again=True, now=clock.now())
     assert code == 0
+
+
+async def test_bootstrap_again_reissues_a_lapsed_owner_link(conn, fake, clock, capsys):
+    db = ConnectionDatabase(conn)
+    args = dict(name="Owner", redirect_to="https://web.test/welcome")
+    assert await bootstrap(db, fake, email="owner@x.test", again=False, now=clock.now(),
+                           **args) == 0
+    first_uid = await one(conn, "select user_id::text from invites")
+    clock.advance(8 * 86400)  # the first link lapsed
+    capsys.readouterr()
+
+    # without --again everything is refused, whatever the email
+    for email in ("owner@x.test", "other@x.test"):
+        assert await bootstrap(db, fake, email=email, again=False, now=clock.now(),
+                               **args) == 1
+    assert "super_admin already exists" in capsys.readouterr().err
+
+    # the auth user changed at Supabase meanwhile: the invite follows it
+    await conn.execute("update auth.users set email = 'old@x.test' where id = %s", [first_uid])
+    calls = len(fake.calls)
+    assert await bootstrap(db, fake, email="Owner@x.test", again=True, now=clock.now(),
+                           **args) == 0
+    assert fake.calls[calls] == ("generate_invite", "owner@x.test", "Owner",
+                                 "https://web.test/welcome")
+    cur = await conn.execute("select user_id::text, expires_at from invites")
+    [(uid, expires_at)] = await cur.fetchall()  # no second invite row
+    assert uid != first_uid and expires_at == clock.now() + dt.timedelta(days=7)
+    assert (await store.get_profile(conn, uid)).role == "super_admin"
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == f"https://p.supabase.co/auth/v1/verify?token=tok-{uid}"
+    assert dt.datetime.fromisoformat(out[1].removeprefix("Expires: ")) == expires_at
+    [(actor, _, details)] = await audits(conn, "invite.link")
+    assert actor is None and "tok-" not in str(details)
