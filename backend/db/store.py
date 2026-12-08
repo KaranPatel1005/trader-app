@@ -206,6 +206,117 @@ async def audit(conn: AsyncConnection, actor: str | None, action: str, target: s
         [actor, action, target, Jsonb(details)])
 
 
+async def _all(conn: AsyncConnection, query: str, params) -> list[dict]:
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(query, params)
+        return [_clean(r) for r in await cur.fetchall()]
+
+
+# --- admin: invites and users -------------------------------------------------------------------
+
+_OPEN_INVITE = "not revoked and accepted_at is null"
+
+
+async def open_invite_exists(conn: AsyncConnection, email: str) -> bool:
+    """An invite for the email (any case) that is neither accepted nor revoked."""
+    cur = await conn.execute(
+        f"select exists (select 1 from invites where lower(email) = lower(%s) and {_OPEN_INVITE})",
+        [email])
+    return (await cur.fetchone())[0]
+
+
+async def insert_invite(conn: AsyncConnection, email: str, name: str, role: str, user_id: str,
+                        actor: str | None, at: dt.datetime, expires_at: dt.datetime) -> dict:
+    return await _one(
+        conn,
+        "insert into invites (email, name, role, user_id, created_by, created_at, expires_at)"
+        " values (%s, %s, %s, %s, %s, %s, %s) returning *",
+        [email, name, role, user_id, actor, at, expires_at])
+
+
+async def upsert_invited_profile(conn: AsyncConnection, user_id: str, name: str, email: str,
+                                 role: str, actor: str | None) -> None:
+    await conn.execute(
+        "insert into profiles (id, name, email, role, created_by) values (%s, %s, %s, %s, %s)"
+        " on conflict (id) do update set name = excluded.name, email = excluded.email,"
+        " role = excluded.role, created_by = excluded.created_by",
+        [user_id, name, email, role, actor])
+
+
+async def get_invite(conn: AsyncConnection, invite_id: str) -> dict | None:
+    if not _is_uuid(invite_id):
+        return None
+    return await _one(conn, "select * from invites where id = %s", [invite_id])
+
+
+async def open_invites(conn: AsyncConnection) -> list[dict]:
+    return await _all(conn, f"select * from invites where {_OPEN_INVITE}"
+                            " order by created_at desc, id", [])
+
+
+async def revoke_invite(conn: AsyncConnection, invite_id: str) -> dict | None:
+    return await _one(conn, "update invites set revoked = true where id = %s returning *",
+                      [invite_id])
+
+
+async def super_admin_exists(conn: AsyncConnection) -> bool:
+    cur = await conn.execute("select exists (select 1 from profiles where role = 'super_admin')")
+    return (await cur.fetchone())[0]
+
+
+async def set_disabled(conn: AsyncConnection, user_id: str, disabled: bool) -> None:
+    await conn.execute("update profiles set disabled = %s where id = %s", [disabled, user_id])
+
+
+_PROFILE_COLUMNS = ("p.id, p.name, p.email, p.role, p.disabled, p.created_by,"
+                    " p.disclaimer_accepted_at, p.created_at")
+
+
+async def profile_row(conn: AsyncConnection, user_id: str) -> dict | None:
+    """The whole profiles row (the admin view), or None."""
+    if not _is_uuid(user_id):
+        return None
+    return await _one(conn, f"select {_PROFILE_COLUMNS} from profiles p where p.id = %s",
+                      [user_id])
+
+
+async def admin_users(conn: AsyncConnection) -> list[dict]:
+    """Every profile with its active wallet's money (None columns when it has none), how many
+    wallets it has reset away and how many OPEN orders it has."""
+    return await _all(
+        conn,
+        f"select {_PROFILE_COLUMNS}, w.id as wallet_id, w.cash, w.blocked_cash, w.start_amount,"
+        " (select count(*) from wallets x where x.user_id = p.id and not x.active)"
+        " as reset_count,"
+        " (select count(*) from orders o where o.user_id = p.id and o.status = 'OPEN')"
+        " as open_orders"
+        " from profiles p left join wallets w on w.user_id = p.id and w.active"
+        " order by p.created_at, p.id", [])
+
+
+async def user_wallets(conn: AsyncConnection, user_id: str) -> list[dict]:
+    return await _all(conn, "select * from wallets where user_id = %s order by created_at, id",
+                      [user_id])
+
+
+async def latest_orders(conn: AsyncConnection, user_id: str, limit: int) -> list[dict]:
+    return await _all(conn, "select * from orders where user_id = %s"
+                            " order by placed_at desc, seq desc limit %s", [user_id, limit])
+
+
+async def user_book(conn: AsyncConnection, table: str, user_id: str) -> list[dict]:
+    """The user's positions or holdings (table is one of those two fixed names)."""
+    if table not in _BOOK_SQL:
+        raise ValueError(f"Unknown book table {table!r}")
+    return await _all(conn, f"select * from {table} where user_id = %s order by symbol, wallet_id",
+                      [user_id])
+
+
+async def lesson_progress(conn: AsyncConnection, user_id: str) -> list[dict]:
+    return await _all(conn, "select * from lesson_progress where user_id = %s"
+                            " order by lesson_slug", [user_id])
+
+
 async def record_outage(conn: AsyncConnection, started_at: dt.datetime, ended_at: dt.datetime,
                         symbols: list[str], caught_up_at: dt.datetime | None,
                         problems: str | None) -> None:

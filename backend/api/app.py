@@ -1,8 +1,8 @@
 """The FastAPI app: shared state, CORS for the web app's origin only, error mapping, routers.
 
 Every money-changing route calls ExchangeService as the signed-in user. A Refused (or
-SaveFailed) becomes its status with a plain {"detail": message}; anything unexpected becomes a
-500 "Internal error" with nothing internal in the body.
+SaveFailed) or an AdminError becomes its status with a plain {"detail": message}; anything
+unexpected becomes a 500 "Internal error" with nothing internal in the body.
 """
 import asyncio
 import datetime as dt
@@ -13,8 +13,9 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from backend.api import me, orders, ws
+from backend.api import admin_users, me, orders, ws
 from backend.auth.deps import ProfileSource
+from backend.auth.supabase_admin import AdminError, SupabaseAdmin
 from backend.auth.tokens import TokenVerifier
 from backend.db.database import Database
 from backend.events import Hub
@@ -34,11 +35,15 @@ class AppDeps:
     profiles: ProfileSource
     db: Database
     hub: Hub
-    admin: object | None = None
+    admin: SupabaseAdmin | None = None
 
 
 async def _refused(request: Request, e: Refused) -> JSONResponse:
     return JSONResponse({"detail": e.detail}, e.status)
+
+
+async def _admin_error(request: Request, e: AdminError) -> JSONResponse:
+    return JSONResponse({"detail": e.message}, e.status)
 
 
 async def _internal(request: Request, e: Exception) -> JSONResponse:
@@ -82,6 +87,7 @@ def create_app(deps: AppDeps) -> FastAPI:
         allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
         allow_headers=["Authorization", "Content-Type"], allow_credentials=False)
     app.add_exception_handler(Refused, _refused)
+    app.add_exception_handler(AdminError, _admin_error)
     app.add_exception_handler(Exception, _internal)
 
     @app.get("/health")
@@ -96,4 +102,5 @@ def create_app(deps: AppDeps) -> FastAPI:
     app.include_router(me.router)
     app.include_router(orders.router)
     app.include_router(ws.router)
+    app.include_router(admin_users.router)
     return app
