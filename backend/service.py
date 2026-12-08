@@ -37,7 +37,6 @@ from engine.nsecore import inr
 log = logging.getLogger(__name__)
 
 CATCHING_UP = "Practice exchange is catching up"
-PROVIDER_NAME = "fake"
 # Settings the engine never reads: changing them is allowed while catching up (so the admin
 # can switch the feed off during an outage) and writes no snapshot then.
 NON_ENGINE_KEYS = frozenset({"wallet_limits", "feed_enabled", "invite_days"})
@@ -45,6 +44,7 @@ CATCH_UP_DELAY = dt.timedelta(seconds=5)  # the minute before live_from must be 
 CANDLE_REFRESH = dt.timedelta(seconds=60)
 MINUTE = dt.timedelta(minutes=1)
 MAX_RATIO = 1000
+DELAYED_AFTER = dt.timedelta(seconds=60)  # "Prices delayed" after this long without an applied price
 
 Write = Callable[[AsyncConnection], Awaitable[None]]
 
@@ -87,12 +87,22 @@ def _iso(t: dt.datetime | None) -> str | None:
 
 class ExchangeService:
     def __init__(self, db: Database, clock: Clock, provider: MarketDataProvider, hub: Hub,
-                 holidays: dict[str, str] | None = None):
+                 holidays: dict[str, str] | None = None, provider_name: str = "fake",
+                 request_limit: int | None = None,
+                 login_status: Callable[[], dict] | None = None,
+                 request_counter: Callable[[], int] | None = None,
+                 live_status: Callable[[], dict] | None = None):
         self._db = db
         self._clock = clock
         self._provider = provider
         self._hub = hub
         self._holidays = holidays
+        self._provider_name = provider_name
+        self._request_limit = request_limit
+        self._login_status = login_status
+        self._request_counter = request_counter
+        self._live_status = live_status
+        self._delayed = False  # the last "Prices delayed" state published
         self._lock = asyncio.Lock()
         self._settings: AppSettings | None = None
         self._session: SessionClock | None = None
@@ -133,6 +143,10 @@ class ExchangeService:
     @property
     def live_from(self) -> dt.datetime | None:
         return self._live_from
+
+    @property
+    def provider_name(self) -> str:
+        return self._provider_name
 
     # ---- the one write path -------------------------------------------------------------
 
@@ -242,11 +256,15 @@ class ExchangeService:
         self._catching_up = True
         await self.retry_catch_up()
 
-    def _catch_up_symbols(self) -> list[str]:
+    def hot_symbols(self) -> set[str]:
+        """Symbols with an open order or a position: polled every 3 s when not live."""
         st = self._ex.state
         symbols = {o.symbol for o in st.orders.values() if o.status == Status.OPEN and o.symbol}
         symbols |= {symbol for _, symbol in st.positions}
-        return sorted(symbols)
+        return symbols
+
+    def _catch_up_symbols(self) -> list[str]:
+        return sorted(self.hot_symbols())
 
     def _days(self, start: dt.date, end: dt.date) -> list[dt.date]:
         days, d = [], start
@@ -640,6 +658,25 @@ class ExchangeService:
             while times and times[0] <= cutoff:
                 times.popleft()
 
+    def delayed(self, now: dt.datetime) -> bool:
+        """"Prices delayed" (Decision 5): the market is open, the feed is on and the service is
+        not catching up, and no price was applied for 60 s or the provider is not logged in."""
+        if (self._catching_up or not self._settings.feed_enabled
+                or not self._session.is_open(now)):
+            return False
+        if self._login_status is not None and not self._login_status().get("logged_in"):
+            return True
+        return self._last_tick_at is None or now - self._last_tick_at > DELAYED_AFTER
+
+    async def check_delayed(self) -> None:
+        """Publish {"type": "feed", "delayed": ...} to every WebSocket when the flag changes."""
+        flag = self.delayed(self._clock.now())
+        if flag == self._delayed:
+            return
+        self._delayed = flag
+        log.info("prices delayed" if flag else "prices live again")
+        await self._hub.publish_feed(flag)
+
     def market(self) -> dict:
         now, ex = self._clock.now(), self._ex
         universe = []
@@ -649,15 +686,21 @@ class ExchangeService:
                              "at": None if tick is None else tick.at.isoformat(),
                              "stale": ex.is_stale(symbol, now)})
         return {"open": self._session.is_open(now),
-                "next_open": _iso(self._session.next_open(now)), "universe": universe}
+                "next_open": _iso(self._session.next_open(now)), "universe": universe,
+                "delayed": self.delayed(now)}
 
     def feed_status(self) -> dict:
         now = self._clock.now()
         self._trim_counters()
         stale = ([s for s in sorted(self._settings.universe) if self._ex.is_stale(s, now)]
                  if self._session.is_open(now) else [])
-        return {"enabled": self._settings.feed_enabled, "provider": PROVIDER_NAME,
+        requests = (self._request_counter() if self._request_counter is not None
+                    else len(self._request_times))
+        return {"enabled": self._settings.feed_enabled, "provider": self._provider_name,
                 "last_tick_at": _iso(self._last_tick_at),
                 "ticks_last_minute": len(self._tick_times),
-                "requests_last_minute": len(self._request_times),
-                "request_limit_per_minute": None, "stale_symbols": stale}
+                "requests_last_minute": requests,
+                "request_limit_per_minute": self._request_limit, "stale_symbols": stale,
+                "delayed": self.delayed(now),
+                "login": self._login_status() if self._login_status is not None else None,
+                "live": self._live_status() if self._live_status is not None else None}

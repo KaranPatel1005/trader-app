@@ -148,6 +148,7 @@ def test_market_route(client, auth):
     r = client.get("/market", headers=auth)
     assert r.status_code == 200 and [u["symbol"] for u in r.json()["universe"]] == [
         "TCS", "INFY", "HAL"]
+    assert r.json()["delayed"] is False
 
 
 def test_candles_route(client, auth, service):
@@ -171,9 +172,9 @@ def test_cors_only_web_origin(client):
 def test_health_no_auth(client):
     body = client.get("/health").json()
     assert body["status"] in ("ok", "degraded")
-    assert body == {"status": "ok", "db": True, "catching_up": False,
-                    "feed": body["feed"], "calendar_warning": "Trading calendar for 2027 is not loaded"}
-    assert body["feed"]["provider"] == "fake"
+    assert body == {"status": "ok", "db": True, "catching_up": False, "delayed": False,
+                    "provider": "fake",
+                    "calendar_warning": "Trading calendar for 2027 is not loaded"}
 
 
 def test_health_degraded_when_db_down_or_catching_up(client, db, service):

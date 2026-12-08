@@ -140,6 +140,12 @@ class Hub:
               for sub in list(self._subs) if symbol in sub.symbols),
             return_exceptions=True)
 
+    async def publish_feed(self, delayed: bool) -> None:
+        """Tell every subscription whether prices are delayed (sent when it changes)."""
+        message = {"type": "feed", "delayed": delayed}
+        await asyncio.gather(*(self._deliver(sub, [message]) for sub in list(self._subs)),
+                             return_exceptions=True)
+
     async def disconnect_user(self, user_id: str, code: int, reason: str) -> None:
         subs = [s for s in self._subs if s.user_id == user_id]
         for sub in subs:
