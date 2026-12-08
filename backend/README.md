@@ -16,7 +16,7 @@ commit; if one leaks, rotate it in the Supabase dashboard.
 - Optional: `PUBLIC_URL` (the backend's public address, recorded at startup) and
   `DEV_CLOCK_START` (see below).
 - Optional: `FEED` (`fake` by default; `groww` for real prices, see section 7) and `LOG_DIR`
-  (default `~/Library/Logs/TraderApp`).
+  (default `~/Library/Logs/TraderApp`; if set, an absolute path or one starting with `~/`).
 
 ## 2. Supabase dashboard settings
 
@@ -56,7 +56,22 @@ to re-issue a fresh link for the same pending invite.
 uv run python -m backend.main
 ```
 
-Serves on `http://127.0.0.1:8000`. The public `GET /health` returns only `status`, `db`,
+Serves on `http://127.0.0.1:8000`. It binds the port before anything else starts, so if the port
+is taken (the installed service, or another dev server) it exits at once, before it touches the
+database or logs in to Groww.
+
+**Dev runs never share the real database.** The installed services (section 9) and the tunnel use
+the database in `~/TraderApp/.env`. A dev server from `~/Desktop/Trader-App` with the fake feed
+would catch up and fill real learners' orders at fake prices, and the always-on tunnel forwards
+`127.0.0.1:8000` to the public address, so learners would reach it. Before running a backend
+from `~/Desktop/Trader-App`:
+
+- point `~/Desktop/Trader-App/.env` (`DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`) at a
+  scratch Supabase project, never the one the services use; and
+- stop **both** agents, not just the backend: `uv run python ops/install_services.py --uninstall`
+  from `~/TraderApp` (install them again afterwards with section 9).
+
+The public `GET /health` returns only `status`, `db`,
 `catching_up`, `delayed`, `provider` and `calendar_warning`; the full feed state (login, live
 feed, request counts) is admin-only at `GET /admin/feed`.
 Startup refuses to run without `DATABASE_URL`, `SUPABASE_URL` and `SUPABASE_SECRET_KEY`. After a
@@ -79,19 +94,28 @@ Development and the tests stay in `~/Desktop/Trader-App`; the installer refuses 
 under those three folders.
 
 ```sh
-git clone ~/Desktop/Trader-App ~/TraderApp
+git clone -b main ~/Desktop/Trader-App ~/TraderApp
 cd ~/TraderApp && uv sync --frozen
 ```
 
-- Copy `.env` across **yourself** (`~/Desktop/Trader-App/.env` to `~/TraderApp/.env`); it is
-  gitignored, so the clone does not carry it.
+- `-b main`: the deploy checkout always runs `main`, whatever branch the Desktop checkout is on.
+- Create `~/TraderApp/.env` **yourself**: it is gitignored, so the clone does not carry it. It
+  holds the production `DATABASE_URL`, `SUPABASE_URL` and `SUPABASE_SECRET_KEY`, and
+  `FEED=groww` (section 7). Once the services run, the Desktop `.env` must point at a scratch
+  database instead (section 5). The installer refuses a missing `.env`, a missing one of those
+  three settings, and a `FEED` other than `groww` (unless given `--allow-fake`).
 - Run the migrations (section 3) and the services (section 9) from `~/TraderApp`.
-- To update later:
+- To update later (merge to `main` in the Desktop checkout first):
 
   ```sh
-  git -C ~/TraderApp pull
+  git -C ~/TraderApp checkout main
+  git -C ~/TraderApp pull --ff-only
+  cd ~/TraderApp && uv run python -m backend.db.migrate     # applies any new migration
   launchctl kickstart -k gui/$(id -u)/com.traderapp.backend
   ```
+
+  If the update changed `ops/launchd/` or `ops/install_services.py`, run the installer again
+  (section 9) instead of the `kickstart`.
 
 ## 7. Groww (owner, once)
 
@@ -152,8 +176,12 @@ Times are IST, on NSE trading days.
 Keep-awake only stops a Mac that is awake from sleeping:
 
 - To wake a sleeping Mac, set `sudo pmset repeat wake MTWRF 08:30:00` (optional). The rule is
-  "wake time ≥ 08:25", so the wake lands inside the keep-awake window.
-- A closed lid on battery still sleeps.
+  "wake time ≥ 08:25", so the wake lands inside the keep-awake window. `pmset repeat` **replaces**
+  any existing repeat schedule: check first with `pmset -g sched`.
+- **Keep the lid open.** Keep-awake (`caffeinate -i`) only stops idle sleep: a closed lid sleeps
+  the Mac even on power, unless an external display, keyboard and power are connected (clamshell
+  mode). A sleeping Mac has no prices, no polling, no tunnel and no 15:45 day save (the save
+  catches up after it wakes).
 - The Mac must stay logged in. launchd agents start at login, and FileVault rules out automatic
   login, so after a reboot log in before 08:25.
 

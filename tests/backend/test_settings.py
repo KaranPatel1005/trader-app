@@ -51,3 +51,17 @@ def test_groww_feed_defaults():
     assert s.tunnel_metrics_url == "http://127.0.0.1:20241"
     assert str(s.log_dir).endswith("Library/Logs/TraderApp")
     assert Settings(_env_file=None, feed="groww").feed == "groww"
+
+
+def test_log_dir_expands_home_and_must_be_absolute(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOG_DIR", "~/x")
+    assert Settings(_env_file=None).log_dir == tmp_path / "x"
+    monkeypatch.setenv("LOG_DIR", str(tmp_path / "abs"))
+    assert Settings(_env_file=None).log_dir == tmp_path / "abs"
+    for bad in ("", "relative/logs", "."):
+        monkeypatch.setenv("LOG_DIR", bad)
+        with pytest.raises(ValidationError, match="LOG_DIR"):
+            Settings(_env_file=None)
+    monkeypatch.delenv("LOG_DIR")
+    assert Settings(_env_file=None).log_dir.is_absolute()

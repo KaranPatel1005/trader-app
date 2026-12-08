@@ -1,9 +1,12 @@
 """Install the launchd agents for the backend and the Cloudflare quick tunnel.
 
-    uv run python ops/install_services.py [--dry-run] [--uninstall]
+    uv run python ops/install_services.py [--dry-run] [--uninstall] [--allow-fake]
 
 Run it from the deploy checkout (~/TraderApp), never from ~/Desktop, ~/Documents or ~/Downloads:
 macOS privacy protection blocks launchd agents from those folders (see backend/README.md).
+
+It refuses a missing .env, a .env without DATABASE_URL, SUPABASE_URL or SUPABASE_SECRET_KEY (named, never
+shown), DEV_CLOCK_START, a relative LOG_DIR, and FEED other than groww unless --allow-fake is given.
 
 The only setting printed is LOG_DIR. Secrets stay in .env and the Keychain; the plists hold none.
 """
@@ -33,6 +36,7 @@ UNLOAD_WAIT = 30  # seconds to wait for an old agent to unload, polled every sec
 BOOTSTRAP_RETRIES = 3  # retries after a failed bootstrap
 BOOTSTRAP_PAUSE = 2  # seconds between bootstrap attempts
 RUNBOOK = "backend/README.md, section 'Deploy checkout'"
+REQUIRED = ("database_url", "supabase_url", "supabase_secret_key")
 
 Run = Callable[[list[str]], subprocess.CompletedProcess]
 
@@ -154,6 +158,8 @@ def main(argv: list[str] | None = None, *, repo: Path = REPO, home: Path | None 
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="print the rendered plists, run nothing")
     mode.add_argument("--uninstall", action="store_true", help="boot out both agents and remove them")
+    parser.add_argument("--allow-fake", action="store_true",
+                        help="install even though FEED is not groww (the service then serves fake prices)")
     args = parser.parse_args(argv)
 
     home = Path.home() if home is None else home
@@ -175,12 +181,27 @@ def main(argv: list[str] | None = None, *, repo: Path = REPO, home: Path | None 
         return 0 if ok else 1
 
     check_repo(repo, home)
+    env_file = repo / ".env"
+    if not env_file.is_file():
+        fail(f"No .env in {repo}. Copy it across yourself first; see {RUNBOOK}.")
     tools = find_tools() if tools is None else tools
     settings = load_settings(repo) if settings is None else settings
     if settings.dev_clock_start is not None:
         fail("DEV_CLOCK_START is set in .env. The installed services run on the real clock: "
              "remove it and run again.")
+    try:
+        settings.require(*REQUIRED)
+    except RuntimeError as e:  # its message names the fields only, never a value
+        fail(f"{e} ({env_file}). The backend would not start without them.")
+    if settings.feed != "groww":
+        if not args.allow_fake:
+            fail(f"FEED is {settings.feed!r}, not groww: the installed service would serve fake prices to "
+                 "learners. Set FEED=groww in .env (backend/README.md section 7), or pass --allow-fake.")
+        print(f"Warning: FEED={settings.feed}: the installed service serves fake prices (--allow-fake).",
+              file=sys.stderr)
     log_dir = Path(settings.log_dir)
+    if not log_dir.is_absolute():
+        fail(f"LOG_DIR must be an absolute path, not {log_dir}: launchd does not resolve relative paths.")
     values = {"REPO": str(repo.resolve()), "UV": tools["UV"], "CLOUDFLARED": tools["CLOUDFLARED"],
               "LOG_DIR": str(log_dir), "HOME": str(home)}
     rendered = {label: render(label, values) for label in LABELS}

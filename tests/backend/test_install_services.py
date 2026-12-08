@@ -3,6 +3,7 @@
 Nothing here runs launchctl, writes to the real ~/Library/LaunchAgents, needs cloudflared, or reads .env.
 """
 import datetime as dt
+import functools
 import plistlib
 import stat
 import string
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import SecretStr
 
+from backend.settings import Settings
 from ops import install_services as inst
 
 BACKEND = "com.traderapp.backend"
@@ -29,10 +31,13 @@ def values(tmp_path: Path) -> dict:
             "LOG_DIR": str(tmp_path / "logs"), "HOME": str(tmp_path)}
 
 
-def fake_settings(log_dir: Path, dev_clock_start=None):
-    return SimpleNamespace(log_dir=log_dir, dev_clock_start=dev_clock_start,
-                           database_url=SecretStr(SECRET_DB), test_database_url=SecretStr(SECRET_DB),
-                           supabase_secret_key=SecretStr(SECRET_KEY))
+def fake_settings(log_dir: Path, dev_clock_start=None, feed="groww", **kw):
+    fields = {"database_url": SecretStr(SECRET_DB), "test_database_url": SecretStr(SECRET_DB),
+              "supabase_url": "https://ref.supabase.invalid", "supabase_secret_key": SecretStr(SECRET_KEY)}
+    fields.update(kw)
+    ns = SimpleNamespace(log_dir=log_dir, dev_clock_start=dev_clock_start, feed=feed, **fields)
+    ns.require = functools.partial(Settings.require, ns)  # the backend's own check, on the fake
+    return ns
 
 
 class FakeLaunchctl:
@@ -79,6 +84,7 @@ def run_main(tmp_path, argv, run=None, settings=None, tools=TOOLS):
     sleeps = []
     repo = tmp_path / "TraderApp"
     repo.mkdir(exist_ok=True)
+    (repo / ".env").touch()  # present (the settings themselves are injected)
     code = inst.main(argv, repo=repo, home=tmp_path, agents_dir=tmp_path / "LaunchAgents", uid=501,
                      run=run if run is not None else FakeLaunchctl(), tools=tools,
                      settings=settings if settings is not None else fake_settings(tmp_path / "logs"),
@@ -342,3 +348,65 @@ def test_load_settings_reads_the_repo_env_file(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "hunter2" not in captured.out + captured.err
     assert "DEV_CLOCK_START" in captured.err
+
+
+# ---- Final review F5/F7: the installer refuses a missing or incomplete .env, a fake feed and a relative LOG_DIR --
+
+
+def test_refuses_a_missing_env_file(tmp_path, capsys):
+    repo = tmp_path / "TraderApp"
+    repo.mkdir()
+    run = FakeLaunchctl()
+    with pytest.raises(SystemExit) as e:
+        inst.main(["--dry-run"], repo=repo, home=tmp_path, agents_dir=tmp_path / "LA", uid=501, run=run,
+                  tools=TOOLS, settings=fake_settings(tmp_path / "logs"), sleep=lambda s: None)
+    assert e.value.code not in (0, None)
+    assert ".env" in capsys.readouterr().err and run.calls == []
+    assert not (tmp_path / "LA").exists()
+
+
+@pytest.mark.parametrize("field", ["database_url", "supabase_url", "supabase_secret_key"])
+def test_refuses_missing_required_settings_naming_only_the_field(tmp_path, capsys, field):
+    run = FakeLaunchctl()
+    with pytest.raises(SystemExit) as e:
+        run_main(tmp_path, [], run=run, settings=fake_settings(tmp_path / "logs", **{field: None}))
+    assert e.value.code not in (0, None)
+    captured = capsys.readouterr()
+    assert field.upper() in captured.err
+    for secret in ("hunter2", SECRET_KEY, "ref.supabase"):
+        assert secret not in captured.out + captured.err
+    assert run.calls == []
+
+
+def test_refuses_the_fake_feed_unless_allowed(tmp_path, capsys):
+    run = FakeLaunchctl()
+    with pytest.raises(SystemExit) as e:
+        run_main(tmp_path, [], run=run, settings=fake_settings(tmp_path / "logs", feed="fake"))
+    assert e.value.code not in (0, None)
+    err = capsys.readouterr().err
+    assert "FEED=groww" in err and "--allow-fake" in err and run.calls == []
+    code, _ = run_main(tmp_path, ["--allow-fake"], run=run, settings=fake_settings(tmp_path / "logs", feed="fake"))
+    assert code == 0 and run.verbs("bootstrap")
+    assert "fake prices" in capsys.readouterr().err  # still warned
+
+
+def test_refuses_a_relative_log_dir(tmp_path, capsys):
+    run = FakeLaunchctl()
+    with pytest.raises(SystemExit):
+        run_main(tmp_path, ["--dry-run"], run=run, settings=fake_settings(Path("logs")))
+    assert "LOG_DIR" in capsys.readouterr().err and run.calls == []
+
+
+def test_load_settings_expands_or_refuses_log_dir(tmp_path, monkeypatch, capsys):
+    for name in ("LOG_DIR", "DEV_CLOCK_START", "FEED", "DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = tmp_path / "TraderApp"
+    repo.mkdir()
+    (repo / ".env").write_text("LOG_DIR=~/applogs\n")
+    assert inst.load_settings(repo).log_dir == tmp_path / "applogs"
+    for bad in ("", "relative/logs"):
+        (repo / ".env").write_text(f"LOG_DIR={bad}\n")
+        with pytest.raises(SystemExit):
+            inst.load_settings(repo)
+        assert "LOG_DIR" in capsys.readouterr().err

@@ -33,6 +33,17 @@ class Settings(BaseSettings):
             raise ValueError("DEV_CLOCK_START needs a UTC offset, e.g. 2026-12-08T10:00:00+05:30")
         return v
 
+    @field_validator("log_dir", mode="before")
+    @classmethod
+    def _log_dir_absolute(cls, v):
+        """'~' is expanded; an empty or relative LOG_DIR is refused (launchd resolves no relative path)."""
+        if v is None or not str(v).strip():
+            raise ValueError("LOG_DIR must be an absolute path (or start with ~/), not empty")
+        path = Path(str(v).strip()).expanduser()
+        if not path.is_absolute():
+            raise ValueError("LOG_DIR must be an absolute path (or start with ~/)")
+        return path
+
     @model_validator(mode="after")
     def _groww_needs_real_clock(self) -> "Settings":
         if self.feed == "groww" and self.dev_clock_start is not None:
