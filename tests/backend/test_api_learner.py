@@ -80,6 +80,8 @@ def test_other_users_order_is_404(client, auth, make_token):
     oid = client.post("/orders", json=LIMIT, headers=auth).json()["id"]
     other = {"Authorization": f"Bearer {make_token('u2')}"}
     assert client.delete(f"/orders/{oid}", headers=other).status_code == 404
+    r = client.patch(f"/orders/{oid}", json={"qty": 2}, headers=other)
+    assert (r.status_code, r.json()) == (404, {"detail": "Order not found"})
 
 
 def test_modify_and_cancel(client, auth, service):

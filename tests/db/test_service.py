@@ -395,7 +395,8 @@ async def test_split_ex_date_must_be_next_trading_day(svc, conn, clock, admin):
 async def test_split_engine_refusal_409(svc, clock, admin, learner):
     await svc.place(learner, {**limit_buy("c1", "TCS", 1, 3850.0), "product": "CNC"})
     clock.set(ist("2026-12-08 16:00"))
-    await refused(svc.apply_split(admin, "TCS", "bonus", 2, 1, dt.date(2026, 12, 9)), 409)
+    await refused(svc.apply_split(admin, "TCS", "bonus", 2, 1, dt.date(2026, 12, 9)), 409,
+                  "Close open orders in TCS first")
 
 
 async def test_reconfigure_refuses_removing_used_symbol(svc, conn, admin, learner):
