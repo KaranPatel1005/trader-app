@@ -267,7 +267,7 @@ def test_prices_only_client_login_hides_sdk_errors(fake_sdk, where):
     with pytest.raises(ProviderUnavailable) as e:
         PricesOnlyClient.login(SecretStr(TOKEN), "123456")
     assert str(e.value) == "Exception"
-    assert e.value.__cause__ is None and e.value.__suppress_context__
+    assert e.value.__cause__ is None and e.value.__context__ is None
 
 
 def test_not_logged_in_is_provider_unavailable():

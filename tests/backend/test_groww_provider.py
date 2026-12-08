@@ -1,6 +1,9 @@
 """GrowwProvider over PricesOnlyClient, with a fake SDK object injected. Nothing reaches Groww."""
+import copy
 import datetime as dt
 import logging
+import pickle
+import threading
 from datetime import date
 
 import pytest
@@ -21,17 +24,23 @@ DAY = date(2026, 12, 8)
 class FakeSDK:
     """Stands in for a logged-in GrowwAPI object. Records every call."""
 
-    def __init__(self, ltp=None, quote=None, candles=None, fail: Exception | None = None):
+    def __init__(self, ltp=None, quote=None, candles=None, fail: Exception | None = None,
+                 block: threading.Event | None = None):
         self.calls: list[tuple[str, dict]] = []
+        self.threads: list[int] = []
         self._ltp = ltp
         self._quote = quote
         self._candles = candles
-        self._fail = fail
+        self.fail = fail
+        self._block = block
 
     def _rec(self, name, kw):
         self.calls.append((name, kw))
-        if self._fail is not None:
-            raise self._fail
+        self.threads.append(threading.get_ident())
+        if self._block is not None:
+            self._block.wait(5)
+        if self.fail is not None:
+            raise self.fail
 
     def get_ltp(self, **kw):
         self._rec("get_ltp", kw)
@@ -78,12 +87,12 @@ class FakeTime:
         self.t += s
 
 
-def provider(sdk=None, not_logged_in=False, now=None):
+def provider(sdk=None, not_logged_in=False, now=None, **kw):
     session = FakeSession(sdk, not_logged_in)
     ft = FakeTime()
     lim = RateLimiter(now=ft.now, sleep=ft.sleep)
     clock = ManualClock(now or ist("2026-12-08 10:00"))
-    return GrowwProvider(session, lim, clock), session, lim
+    return GrowwProvider(session, lim, clock, **kw), session, lim
 
 
 def test_constants_come_from_the_sdk():
@@ -142,7 +151,7 @@ def test_client_exchange_token_and_candles_arguments():
     assert sdk.calls[1] == ("get_historical_candles", {
         "exchange": "NSE", "segment": "CASH", "groww_symbol": "NSE-TCS",
         "start_time": "2026-12-08 09:15:00", "end_time": "2026-12-08 15:30:00",
-        "candle_interval": "1minute"})
+        "candle_interval": "1minute", "timeout": 10})
 
 
 async def test_candles_parse_ist_and_filter_session():
@@ -191,7 +200,8 @@ async def test_quote_maps_ohlc_and_prev_close():
     sdk = FakeSDK(quote=q)
     p, _, _ = provider(sdk)
     out = await p.get_quote("TCS")
-    assert sdk.calls == [("get_quote", {"exchange": "NSE", "segment": "CASH", "trading_symbol": "TCS"})]
+    assert sdk.calls == [("get_quote", {"exchange": "NSE", "segment": "CASH", "trading_symbol": "TCS",
+                                                "timeout": 10})]
     assert (out.symbol, out.ltp, out.open, out.high, out.low, out.prev_close) == ("TCS", 101.5, 100.5, 102.0, 99.5,
                                                                                  100.0)
     assert out.at == ist("2026-12-08 10:05") and out.at.tzinfo == IST
@@ -214,7 +224,7 @@ async def test_provider_error_hides_message(caplog):
     with pytest.raises(ProviderUnavailable) as ei:
         await p.get_ltp(["TCS"])
     assert str(ei.value) == "Exception"
-    assert ei.value.__cause__ is None and ei.value.__suppress_context__
+    assert ei.value.__cause__ is None and ei.value.__context__ is None
     assert "eyJ" not in caplog.text
     assert session.rejected == 0
 
@@ -228,6 +238,7 @@ async def test_auth_exception_drops_session_client(exc):
     with pytest.raises(ProviderUnavailable) as ei:
         await p.get_quote("TCS")
     assert type(ei.value) is ProviderUnavailable and str(ei.value) == "TokenRejected"
+    assert ei.value.__context__ is None and ei.value.__cause__ is None
     assert session.rejected == 1
 
 
@@ -299,3 +310,180 @@ def test_make_feed_wraps_and_translates(monkeypatch):
     with pytest.raises(ProviderUnavailable) as ei:
         PricesOnlyClient(sdk).make_feed()
     assert str(ei.value) == "ConnectionError"
+
+
+# ---------------------------------------------------------------- fix round 1
+
+
+def _no_chain(err: BaseException) -> None:
+    assert err.__context__ is None and err.__cause__ is None
+
+
+@pytest.mark.parametrize("method,args", [("ltp", (["TCS"],)), ("quote", ("TCS",)), ("candles", ("TCS", DAY)),
+                                         ("exchange_token", ("TCS",))])
+def test_client_errors_have_no_context(method, args):
+    client = PricesOnlyClient(FakeSDK(fail=RuntimeError("Bearer eyJa.b.c")))
+    with pytest.raises(ProviderUnavailable) as ei:
+        getattr(client, method)(*args)
+    assert str(ei.value) == "RuntimeError"
+    _no_chain(ei.value)
+
+
+def test_feed_errors_have_no_context():
+    feed = PricesOnlyFeed(FakeGrowwFeed(fail=RuntimeError("Bearer eyJa.b.c")))
+    with pytest.raises(ProviderUnavailable) as ei:
+        feed.subscribe_ltp([])
+    _no_chain(ei.value)
+
+
+async def test_provider_error_chain_is_empty_through_thread():
+    p, _, _ = provider(FakeSDK(fail=RuntimeError("Bearer eyJa.b.c")))
+    for call in (lambda: p.get_ltp(["TCS"]), lambda: p.get_quote("TCS"), lambda: p.get_intraday_candles("TCS", DAY)):
+        with pytest.raises(ProviderUnavailable) as ei:
+            await call()
+        assert str(ei.value) == "RuntimeError"
+        _no_chain(ei.value)
+
+
+def test_login_error_has_no_context_and_clears_secrets(monkeypatch):
+    from pydantic import SecretStr
+
+    from backend.market import groww_client
+
+    class FakeGrowwAPI:
+        @staticmethod
+        def get_access_token(api_key, totp):
+            raise RuntimeError(f"rejected {api_key} {totp}")
+
+    monkeypatch.setattr(groww_client, "GrowwAPI", FakeGrowwAPI)
+    with pytest.raises(ProviderUnavailable) as ei:
+        PricesOnlyClient.login(SecretStr("tok-s3cr3t"), "123456")
+    assert str(ei.value) == "RuntimeError"
+    _no_chain(ei.value)
+    tb = ei.value.__traceback__
+    while tb is not None:
+        for v in tb.tb_frame.f_locals.values():
+            assert "s3cr3t" not in repr(v) and "123456" not in repr(v)
+            if isinstance(v, SecretStr):
+                raise AssertionError("SecretStr left in a traceback frame")
+        tb = tb.tb_next
+
+
+@pytest.mark.parametrize("wrapper", [lambda: PricesOnlyClient(FakeSDK()), lambda: PricesOnlyFeed(FakeGrowwFeed())])
+def test_wrappers_cannot_be_pickled_or_copied(wrapper):
+    w = wrapper()
+    for attempt in (lambda: pickle.dumps(w), lambda: copy.copy(w), lambda: copy.deepcopy(w),
+                    lambda: w.__getstate__(), lambda: w.__reduce__(), lambda: w.__reduce_ex__(2)):
+        with pytest.raises(TypeError):
+            attempt()
+
+
+async def test_call_timeout_becomes_provider_unavailable():
+    gate = threading.Event()
+    sdk = FakeSDK(block=gate)
+    p, _, _ = provider(sdk, call_timeout=0.05)
+    try:
+        with pytest.raises(ProviderUnavailable) as ei:
+            await p.get_ltp(["TCS"])
+        assert str(ei.value) == "TimeoutError"
+        _no_chain(ei.value)
+    finally:
+        gate.set()
+
+
+def test_sdk_data_calls_pass_a_timeout():
+    sdk = FakeSDK(quote={}, candles=[])
+    client = PricesOnlyClient(sdk)
+    client.ltp(["TCS"])
+    client.quote("TCS")
+    client.candles("TCS", DAY)
+    assert [kw["timeout"] for _, kw in sdk.calls] == [10, 10, 10]
+
+
+async def test_sdk_call_runs_off_the_event_loop_thread():
+    sdk = FakeSDK()
+    p, _, _ = provider(sdk)
+    await p.get_ltp(["TCS"])
+    assert sdk.threads and threading.get_ident() not in sdk.threads
+
+
+@pytest.mark.parametrize("code", ["GA005", "401", "403"])
+async def test_token_error_codes_in_failure_envelope_are_token_rejected(code):
+    sdk = FakeSDK(fail=sdk_exc.GrowwAPIException(msg="Bearer eyJa.b.c", code=code))
+    with pytest.raises(TokenRejected):
+        PricesOnlyClient(sdk).ltp(["TCS"])
+    p, session, _ = provider(sdk)
+    with pytest.raises(ProviderUnavailable) as ei:
+        await p.get_ltp(["TCS"])
+    assert str(ei.value) == "TokenRejected" and session.rejected == 1
+
+
+async def test_three_plain_sdk_errors_in_a_row_drop_the_client_once():
+    sdk = FakeSDK(fail=sdk_exc.GrowwAPIException(msg="x", code="GA000"))
+    p, session, _ = provider(sdk)
+    for i in range(2):
+        with pytest.raises(ProviderUnavailable, match="^GrowwAPIException$"):
+            await p.get_ltp(["TCS"])
+    assert session.rejected == 0
+    sdk.fail = None  # a success resets the count
+    await p.get_ltp(["TCS"])
+    sdk.fail = sdk_exc.GrowwAPIException(msg="x", code="GA000")
+    for i in range(2):
+        with pytest.raises(ProviderUnavailable):
+            await p.get_ltp(["TCS"])
+    assert session.rejected == 0
+    with pytest.raises(ProviderUnavailable):
+        await p.get_ltp(["TCS"])
+    assert session.rejected == 1
+    for i in range(2):
+        with pytest.raises(ProviderUnavailable):
+            await p.get_ltp(["TCS"])
+    assert session.rejected == 1  # counted afresh after the drop
+
+
+async def test_other_errors_do_not_count_toward_token_suspicion():
+    sdk = FakeSDK(fail=RuntimeError("x"))
+    p, session, _ = provider(sdk)
+    for i in range(5):
+        with pytest.raises(ProviderUnavailable):
+            await p.get_ltp(["TCS"])
+    assert session.rejected == 0
+
+
+async def test_candles_convert_to_float_and_drop_bad_rows():
+    rows = [
+        ["2026-12-08T09:15:00", "1", 2, 0.5, 1.5, 100, None],
+        ["2026-12-08T09:16:00", float("nan"), 2, 1, 1, 1, None],
+        ["2026-12-08T09:17:00", 1, 2, True, 1, 1, None],
+        ["2026-12-08T09:18:00", 1, 2],
+        ["2026-12-08T09:19:00", 1, 2, 1, "x", 1, None],
+        None,
+        {"t": 1},
+        ["2026-12-08T09:20:00", 3, 4, 2, 3.5, 7.0, None],
+    ]
+    p, _, _ = provider(FakeSDK(candles=rows))
+    bars = await p.get_intraday_candles("TCS", DAY)
+    assert [b.t for b in bars] == [ist("2026-12-08 09:15"), ist("2026-12-08 09:20")]
+    assert all(isinstance(x, float) for b in bars for x in (b.o, b.h, b.l, b.c))
+    assert bars[0].o == 1.0 and bars[1].v == 7
+
+
+async def test_candles_unexpected_shape_is_provider_unavailable():
+    p, _, _ = provider(FakeSDK(candles=5))
+    with pytest.raises(ProviderUnavailable) as ei:
+        await p.get_intraday_candles("TCS", DAY)
+    assert str(ei.value) == "TypeError"
+    _no_chain(ei.value)
+
+
+async def test_candles_all_outside_session_logs_one_warning(caplog):
+    caplog.set_level(logging.WARNING)
+    rows = [["2026-12-08T03:45:00", 1, 1, 1, 1, 1, None], ["2026-12-08T03:46:00", 1, 1, 1, 1, 1, None]]
+    p, _, _ = provider(FakeSDK(candles=rows))
+    assert await p.get_intraday_candles("TCS", DAY) == []
+    msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert msgs == ["candle times outside session; check the timestamp format"]
+    caplog.clear()
+    p2, _, _ = provider(FakeSDK(candles=[]))
+    assert await p2.get_intraday_candles("TCS", DAY) == []
+    assert not caplog.records

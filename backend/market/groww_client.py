@@ -1,13 +1,18 @@
 """The only file that imports the Groww SDK. PricesOnlyClient forwards an explicit allowlist of price calls.
 
 Every SDK error is translated here: authentication and authorisation failures become TokenRejected(), anything
-else becomes ProviderUnavailable(<type name>). The SDK's own message is never kept, since it can carry a token.
+else becomes ProviderUnavailable(<type name>). The SDK's own message is never kept, since it can carry a token:
+the new error is built inside `except` and raised after the block, so it has no __context__ or __cause__ that
+leads back to the SDK exception, its message or its frames.
+
+Neither wrapper can be pickled or copied, so the SDK object cannot leave its slot that way either.
 """
 import datetime as dt
 import math
 
 from growwapi import GrowwAPI, GrowwFeed
-from growwapi.groww.exceptions import GrowwAPIAuthenticationException, GrowwAPIAuthorisationException
+from growwapi.groww.exceptions import (GrowwAPIAuthenticationException, GrowwAPIAuthorisationException,
+                                       GrowwAPIException)
 from pydantic import SecretStr
 
 from backend.market.provider import ProviderUnavailable, TokenRejected
@@ -17,10 +22,18 @@ SEGMENT_CASH = GrowwAPI.SEGMENT_CASH
 CANDLE_INTERVAL_MIN_1 = GrowwAPI.CANDLE_INTERVAL_MIN_1
 
 MAX_LTP_SYMBOLS = 50
+CALL_TIMEOUT = 10  # seconds, passed to every SDK data call that takes a timeout (the SDK default is none)
+
+# Error codes that mean the access token is no good. "401"/"403" are what the SDK's own auth exceptions carry;
+# GA005 ("User not authorised to perform this operation") is the documented FAILURE-envelope code, which the
+# SDK raises as a plain GrowwAPIException before it looks at the HTTP status.
+TOKEN_REJECTED_CODES = frozenset({"401", "403", "GA005"})
 
 
 def _translated(e: Exception) -> ProviderUnavailable:
     if isinstance(e, (GrowwAPIAuthenticationException, GrowwAPIAuthorisationException)):
+        return TokenRejected()
+    if isinstance(e, GrowwAPIException) and str(getattr(e, "code", "")) in TOKEN_REJECTED_CODES:
         return TokenRejected()
     return ProviderUnavailable(type(e).__name__)
 
@@ -29,7 +42,28 @@ def _is_price(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
-class PricesOnlyFeed:
+class _NoCopy:
+    """Refuses pickling and copying: the default slot support would hand out the SDK object."""
+
+    __slots__ = ()
+
+    def __getstate__(self):
+        raise TypeError(f"{type(self).__name__} cannot be pickled or copied")
+
+    def __reduce__(self):
+        raise TypeError(f"{type(self).__name__} cannot be pickled or copied")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError(f"{type(self).__name__} cannot be pickled or copied")
+
+    def __copy__(self):
+        raise TypeError(f"{type(self).__name__} cannot be pickled or copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError(f"{type(self).__name__} cannot be pickled or copied")
+
+
+class PricesOnlyFeed(_NoCopy):
     """Wraps a GrowwFeed object. Only LTP subscribe, read and unsubscribe are forwarded."""
 
     __slots__ = ("__feed",)
@@ -45,22 +79,25 @@ class PricesOnlyFeed:
         try:
             return self.__feed.subscribe_ltp(instruments)
         except Exception as e:
-            raise _translated(e) from None
+            err = _translated(e)
+        raise err
 
     def get_ltp(self) -> dict:
         try:
             return self.__feed.get_ltp()
         except Exception as e:
-            raise _translated(e) from None
+            err = _translated(e)
+        raise err
 
     def unsubscribe_ltp(self, instruments: list[dict]):
         try:
             return self.__feed.unsubscribe_ltp(instruments)
         except Exception as e:
-            raise _translated(e) from None
+            err = _translated(e)
+        raise err
 
 
-class PricesOnlyClient:
+class PricesOnlyClient(_NoCopy):
     """Wraps a logged-in GrowwAPI object. The SDK object sits in a name-mangled slot; nothing else is exposed.
 
     The methods are synchronous (the SDK is) and are called only through asyncio.to_thread.
@@ -81,8 +118,12 @@ class PricesOnlyClient:
             access_token = GrowwAPI.get_access_token(api_key=token_value.get_secret_value(), totp=totp_code)
             api = GrowwAPI(access_token)
         except Exception as e:
-            raise ProviderUnavailable(type(e).__name__) from None
-        return PricesOnlyClient(api)
+            err = ProviderUnavailable(type(e).__name__)
+        else:
+            return PricesOnlyClient(api)
+        # Clear the secrets from this frame, which the raised error's traceback keeps.
+        token_value = totp_code = access_token = None  # noqa: F841
+        raise err
 
     def ltp(self, symbols: list[str]) -> dict[str, float]:
         """Last prices for at most 50 NSE cash symbols, keyed by the bare symbol. Missing or non-numeric
@@ -93,9 +134,14 @@ class PricesOnlyClient:
             return {}
         try:
             data = self.__api.get_ltp(segment=SEGMENT_CASH,
-                                      exchange_trading_symbols=tuple(f"NSE_{s}" for s in symbols))
+                                      exchange_trading_symbols=tuple(f"NSE_{s}" for s in symbols),
+                                      timeout=CALL_TIMEOUT)
         except Exception as e:
-            raise _translated(e) from None
+            err = _translated(e)
+        else:
+            err = None
+        if err is not None:
+            raise err
         if not isinstance(data, dict):
             raise ProviderUnavailable("BadResponse")
         out: dict[str, float] = {}
@@ -109,9 +155,11 @@ class PricesOnlyClient:
 
     def quote(self, symbol: str) -> dict:
         try:
-            return self.__api.get_quote(exchange=EXCHANGE_NSE, segment=SEGMENT_CASH, trading_symbol=symbol)
+            return self.__api.get_quote(exchange=EXCHANGE_NSE, segment=SEGMENT_CASH, trading_symbol=symbol,
+                                        timeout=CALL_TIMEOUT)
         except Exception as e:
-            raise _translated(e) from None
+            err = _translated(e)
+        raise err
 
     def candles(self, symbol: str, day: dt.date) -> list[list]:
         """1-minute rows [ts, o, h, l, c, v, oi] for the session of `day`, as the SDK returns them."""
@@ -119,19 +167,23 @@ class PricesOnlyClient:
             return self.__api.get_historical_candles(
                 exchange=EXCHANGE_NSE, segment=SEGMENT_CASH, groww_symbol=f"NSE-{symbol}",
                 start_time=f"{day} 09:15:00", end_time=f"{day} 15:30:00",
-                candle_interval=CANDLE_INTERVAL_MIN_1)["candles"]
+                candle_interval=CANDLE_INTERVAL_MIN_1, timeout=CALL_TIMEOUT)["candles"]
         except Exception as e:
-            raise _translated(e) from None
+            err = _translated(e)
+        raise err
 
     def exchange_token(self, symbol: str) -> str:
+        """The SDK method takes no timeout (it downloads the instrument list once); callers bound it."""
         try:
             return str(self.__api.get_instrument_by_exchange_and_trading_symbol(
                 exchange=EXCHANGE_NSE, trading_symbol=symbol)["exchange_token"])
         except Exception as e:
-            raise _translated(e) from None
+            err = _translated(e)
+        raise err
 
     def make_feed(self) -> PricesOnlyFeed:
         try:
             return PricesOnlyFeed(GrowwFeed(self.__api))
         except Exception as e:
-            raise _translated(e) from None
+            err = _translated(e)
+        raise err
