@@ -405,3 +405,27 @@ class PgProfiles:
     async def get(self, user_id: str) -> User | None:
         async with self._db.connection() as conn:
             return await get_profile(conn, user_id)
+
+
+# --- the day saver: traded (symbol, IST day) pairs and saved files ------------------------------
+
+async def pending_stock_days(conn: AsyncConnection, since: dt.date,
+                             until: dt.date) -> list[tuple[str, dt.date]]:
+    """Each distinct (symbol, IST day) with a fill on a day in [since, until] and no stock_days
+    row yet, by day then symbol."""
+    cur = await conn.execute(
+        "select distinct f.symbol, (f.filled_at at time zone 'Asia/Kolkata')::date as day"
+        " from fills f"
+        " where (f.filled_at at time zone 'Asia/Kolkata')::date between %s and %s"
+        " and not exists (select 1 from stock_days s where s.symbol = f.symbol"
+        "  and s.day = (f.filled_at at time zone 'Asia/Kolkata')::date)"
+        " order by day, f.symbol", [since, until])
+    return [(symbol, day) for symbol, day in await cur.fetchall()]
+
+
+async def insert_stock_day(conn: AsyncConnection, symbol: str, day: dt.date, storage_path: str,
+                           bars: int, at: dt.datetime) -> None:
+    await conn.execute(
+        "insert into stock_days (symbol, day, storage_path, bars, saved_at)"
+        " values (%s, %s, %s, %s, %s) on conflict (symbol, day) do nothing",
+        [symbol, day, storage_path, bars, at])
