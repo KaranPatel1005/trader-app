@@ -1,0 +1,373 @@
+"""LiveFeed: the Groww live feed in polling mode. A fake client with fake feeds and scripted get_ltp payloads
+stands in for the SDK; nothing reaches Groww."""
+import asyncio
+import datetime as dt
+import gc
+import logging
+import threading
+import weakref
+
+import pytest
+
+from backend.clock import ManualClock
+from backend.market.groww_feed import BACKOFF, FRESH, MAX_SUBSCRIPTIONS, LiveFeed
+from backend.market.provider import NotLoggedIn, ProviderUnavailable, TokenRejected
+from engine.core import IST
+from tests.helpers import ist
+
+T0 = ist("2026-12-08 10:00")
+TOKENS = {"RELIANCE": 2885, "TCS": 11536, "INFY": 1594, "X": 7, "Y": 8}
+
+ALIVE: "weakref.WeakSet[FakeFeed]" = weakref.WeakSet()
+
+
+def ms(t: dt.datetime) -> float:
+    return t.timestamp() * 1000.0
+
+
+def inst(tok: str) -> dict:
+    return {"exchange": "NSE", "segment": "CASH", "exchange_token": tok}
+
+
+def payload(entries: dict) -> dict:
+    return {"ltp": {"NSE": {"CASH": entries}}}
+
+
+class FeedRecord:
+    """What one fake feed saw. Kept by the fake client, so the feed object itself can be garbage collected."""
+
+    def __init__(self):
+        self.subscribed: list[str] = []
+        self.sub_calls: list[list[dict]] = []
+        self.unsub_calls: list[list[dict]] = []
+        self.threads: set[int] = set()
+
+
+class FakeFeed:
+    def __init__(self, client: "FakeClient", rec: FeedRecord):
+        self.client = client
+        self.rec = rec
+        ALIVE.add(self)
+
+    def subscribe_ltp(self, instruments):
+        self.rec.threads.add(threading.get_ident())
+        self.rec.sub_calls.append(list(instruments))
+        self.rec.subscribed += [i["exchange_token"] for i in instruments]
+
+    def unsubscribe_ltp(self, instruments):
+        self.rec.threads.add(threading.get_ident())
+        self.rec.unsub_calls.append(list(instruments))
+        gone = {i["exchange_token"] for i in instruments}
+        self.rec.subscribed = [t for t in self.rec.subscribed if t not in gone]
+        if self.client.unsub_fail is not None:
+            raise self.client.unsub_fail
+
+    def get_ltp(self):
+        self.rec.threads.add(threading.get_ident())
+        p = self.client.payload
+        if isinstance(p, Exception):
+            raise type(p)(*p.args)  # a fresh error each time, so no traceback keeps an old feed referenced
+        return p() if callable(p) else p
+
+
+class FakeClient:
+    def __init__(self, clock: ManualClock):
+        self.clock = clock
+        self.feeds: list[FeedRecord] = []
+        self.built_at: list[dt.datetime] = []
+        self.lookups: list[str] = []
+        self.payload = payload({})
+        self.make_fail: Exception | None = None
+        self.unsub_fail: Exception | None = None
+        self.lookup_fail: dict[str, Exception] = {}
+        self.max_alive_at_build = 0
+
+    def exchange_token(self, symbol):
+        self.lookups.append(symbol)
+        if symbol in self.lookup_fail:
+            raise self.lookup_fail[symbol]
+        return TOKENS.get(symbol, 1000 + len(self.lookups))
+
+    def make_feed(self):
+        gc.collect()
+        self.max_alive_at_build = max(self.max_alive_at_build, len(ALIVE))
+        self.built_at.append(self.clock.now())
+        if self.make_fail is not None:
+            raise self.make_fail
+        rec = FeedRecord()
+        self.feeds.append(rec)
+        return FakeFeed(self, rec)
+
+
+class FakeSession:
+    def __init__(self, client):
+        self._client = client
+        self.fail: Exception | None = None
+        self.rejected = 0
+
+    async def client(self):
+        if self.fail is not None:
+            raise self.fail
+        return self._client
+
+    def on_rejected(self):
+        self.rejected += 1
+
+
+class FakeLimiter:
+    def __init__(self):
+        self.acquired = 0
+
+    async def acquire(self):
+        self.acquired += 1
+
+
+@pytest.fixture(autouse=True)
+def _clear_alive():
+    gc.collect()
+    yield
+    gc.collect()
+
+
+def make(symbols, **kw):
+    clock = ManualClock(T0)
+    client = FakeClient(clock)
+    session = FakeSession(client)
+    limiter = FakeLimiter()
+    universe = list(symbols)
+    live = LiveFeed(session, limiter, clock, lambda: list(universe), **kw)
+    return live, client, session, limiter, clock, universe
+
+
+async def test_start_subscribes_with_string_exchange_tokens():
+    live, client, _, limiter, _, _ = make(["RELIANCE", "TCS"])
+    await live.start()
+    feed = client.feeds[0]
+    assert feed.sub_calls == [[inst("2885"), inst("11536")]]
+    assert all(isinstance(i["exchange_token"], str) for i in feed.sub_calls[0])
+    assert limiter.acquired == 3  # one per lookup, one for the feed
+    assert feed.threads and threading.get_ident() not in feed.threads
+    assert live.connected is True
+    # Tokens are cached across rebuilds: a second start looks nothing up again.
+    await live.start()
+    assert client.lookups == ["RELIANCE", "TCS"]
+    assert limiter.acquired == 4
+    assert client.feeds[0].unsub_calls == [[inst("2885"), inst("11536")]]
+    assert client.max_alive_at_build == 0
+
+
+async def test_snapshot_maps_tokens_and_drops_old_or_repeated():
+    live, client, _, _, clock, _ = make(["RELIANCE", "TCS"])
+    await live.start()
+    fresh_t = clock.now() - dt.timedelta(seconds=2)
+    client.payload = payload({"2885": {"tsInMillis": float(ms(fresh_t)), "ltp": 1419.1},
+                              "11536": {"tsInMillis": int(ms(clock.now() - dt.timedelta(seconds=30))),
+                                        "ltp": 3900}})
+    snap = await live.snapshot()
+    assert snap == {"RELIANCE": (1419.1, fresh_t)}
+    price, at = snap["RELIANCE"]
+    assert at.tzinfo is not None and at.utcoffset() == dt.timedelta(hours=5, minutes=30)
+    assert live.last_data_at == clock.now()
+    assert await live.snapshot() == {}  # same payload again: nothing newer
+    # A newer tick with an integer price is taken.
+    newer = clock.now() - dt.timedelta(seconds=1)
+    client.payload = payload({"2885": {"tsInMillis": int(ms(newer)), "ltp": 1420}})
+    assert await live.snapshot() == {"RELIANCE": (1420.0, newer)}
+    # Exactly FRESH old is still fresh; older is not.
+    clock.advance(1)
+    edge = clock.now() - FRESH
+    client.payload = payload({"11536": {"tsInMillis": ms(edge), "ltp": 3901.5}})
+    assert await live.snapshot() == {"TCS": (3901.5, edge)}
+    st = live.status()
+    assert st == {"connected": True, "last_data_at": clock.now().isoformat()}
+
+
+async def test_malformed_payload_keeps_good_entries():
+    live, client, _, _, clock, _ = make(["RELIANCE", "TCS", "INFY"])
+    await live.start()
+    t = clock.now() - dt.timedelta(seconds=1)
+    client.payload = payload({
+        "2885": {"tsInMillis": ms(t), "ltp": 1419.1},
+        "11536": {"tsInMillis": ms(t)},                       # no ltp
+        "1594": {"tsInMillis": ms(t), "ltp": "abc"},          # non-numeric
+        "7": {"tsInMillis": ms(t), "ltp": True},              # bool, and not subscribed
+        "99": "junk",
+    })
+    assert await live.snapshot() == {"RELIANCE": (1419.1, t)}
+    for bad in ({"tsInMillis": ms(t), "ltp": None}, {"tsInMillis": None, "ltp": 1.0},
+                {"tsInMillis": True, "ltp": 1.0}, {"tsInMillis": ms(t), "ltp": float("nan")},
+                {"tsInMillis": float("inf"), "ltp": 1.0}, {"tsInMillis": ms(t), "ltp": float("inf")},
+                {"ltp": 1.0}, None, [1, 2]):
+        client.payload = payload({"11536": bad})
+        assert await live.snapshot() == {}
+    for junk in (None, {}, {"ltp": None}, {"ltp": {"NSE": None}}, {"ltp": {"NSE": {"CASH": [1]}}}, "x"):
+        client.payload = junk
+        assert await live.snapshot() == {}
+    assert live.connected is True  # malformed is not broken
+
+
+async def test_exception_marks_broken_and_rebuilds_with_backoff(caplog):
+    caplog.set_level(logging.WARNING)
+    live, client, _, _, clock, _ = make(["RELIANCE"])
+    await live.maintain(market_open=True)  # never started: first attempt immediately
+    assert len(client.feeds) == 1
+    client.payload = lambda: payload({"2885": {"tsInMillis": ms(clock.now()), "ltp": 100.0}})
+    assert await live.snapshot()
+    await live.maintain(market_open=True)
+    assert len(client.feeds) == 1
+    outage_start = clock.now()
+    client.payload = ProviderUnavailable("ConnectionError: s3cr3t detail")
+    for _ in range(30 * 60):  # a 30-minute outage, one tick a second
+        clock.advance(1)
+        assert await live.snapshot() == {}
+        assert live.connected is False
+        await live.maintain(market_open=True)
+    rebuilds = [round((t - outage_start).total_seconds() / 60) for t in client.built_at[1:]]
+    assert rebuilds == [1, 3, 7, 15, 30]
+    assert len(client.feeds) == 6  # the first feed plus 5 rebuilt during the outage
+    assert client.max_alive_at_build == 0
+    assert all(f.unsub_calls for f in client.feeds[:-1])
+    assert "s3cr3t" not in caplog.text and "ProviderUnavailable" in caplog.text
+    # Fresh data resets the steps: the next silence rebuilds after BACKOFF[0] again.
+    client.payload = lambda: payload({"2885": {"tsInMillis": ms(clock.now()), "ltp": 101.0}})
+    clock.advance(1)
+    assert await live.snapshot()
+    await live.maintain(market_open=True)
+    assert live.connected is True
+    back = clock.now()
+    client.payload = payload({})  # connected but silent
+    while len(client.feeds) == 6:
+        clock.advance(1)
+        await live.snapshot()
+        await live.maintain(market_open=True)
+    assert client.built_at[-1] - back == dt.timedelta(minutes=BACKOFF[0])
+
+
+async def test_never_started_and_failed_starts_follow_backoff(caplog):
+    caplog.set_level(logging.WARNING)
+    live, client, session, _, clock, _ = make(["RELIANCE"])
+    session.fail = NotLoggedIn("Price feed not logged in")
+    attempts = []
+    orig = session.client
+
+    async def counting():
+        attempts.append(clock.now())
+        return await orig()
+    session.client = counting
+    for _ in range(16 * 60):
+        await live.maintain(market_open=True)
+        clock.advance(1)
+    mins = [round((t - T0).total_seconds() / 60) for t in attempts]
+    assert mins == [0, 1, 3, 7, 15]
+    assert "NotLoggedIn" in caplog.text and live.connected is False
+    # Outside market hours nothing is attempted.
+    n = len(attempts)
+    for _ in range(60):
+        clock.advance(60)
+        await live.maintain(market_open=False)
+    assert len(attempts) == n
+
+
+async def test_make_feed_failure_and_timeout_count_as_failures(caplog):
+    caplog.set_level(logging.WARNING)
+    live, client, _, _, clock, _ = make(["RELIANCE"], call_timeout=0.05)
+    client.make_fail = ProviderUnavailable("ConnectError")
+    await live.maintain(market_open=True)
+    assert live.connected is False and "ProviderUnavailable" in caplog.text
+    client.make_fail = None
+    gate = threading.Event()
+    client.payload = lambda: gate.wait(2) or payload({})
+    clock.advance(60)
+    await live.maintain(market_open=True)
+    assert live.connected is True
+    assert await live.snapshot() == {}  # get_ltp hangs past the timeout
+    gate.set()
+    assert live.connected is False
+    assert "TimeoutError" in caplog.text
+
+
+async def test_failed_lookup_skips_symbol_and_is_retried():
+    live, client, session, _, clock, _ = make(["RELIANCE", "TCS"])
+    client.lookup_fail["TCS"] = ProviderUnavailable("KeyError")
+    await live.start()
+    assert client.feeds[0].sub_calls == [[inst("2885")]]
+    del client.lookup_fail["TCS"]
+    clock.advance(60)
+    await live.maintain(market_open=True)
+    assert client.feeds[0].sub_calls[-1] == [inst("11536")]
+    # A rejected token aborts the start and tells the session.
+    live2, client2, session2, _, _, _ = make(["RELIANCE"])
+    client2.lookup_fail["RELIANCE"] = TokenRejected()
+    with pytest.raises(TokenRejected):
+        await live2.start()
+    assert session2.rejected == 1 and client2.feeds == []
+
+
+async def test_universe_change_resubscribes_within_one_step():
+    live, client, _, _, _, universe = make(["RELIANCE", "Y"])
+    await live.start()
+    feed = client.feeds[0]
+    universe[:] = ["RELIANCE", "X"]
+    await live.maintain(market_open=False)  # resubscription happens outside market hours too
+    assert feed.sub_calls[-1] == [inst("7")]
+    assert feed.unsub_calls == [[inst("8")]]
+    assert sorted(feed.subscribed) == ["2885", "7"]
+    assert len(client.feeds) == 1
+    await live.maintain(market_open=False)
+    assert len(feed.sub_calls) == 2 and len(feed.unsub_calls) == 1
+
+
+async def test_stop_unsubscribes_and_drops():
+    live, client, _, _, _, _ = make(["RELIANCE", "TCS"])
+    await live.start()
+    await live.stop()
+    assert client.feeds[0].unsub_calls == [[inst("2885"), inst("11536")]]
+    assert live.connected is False
+    assert live.status() == {"connected": False, "last_data_at": None}
+    assert await live.snapshot() == {}
+    await live.stop()  # idempotent
+    assert len(client.feeds[0].unsub_calls) == 1
+    # Best effort: a failing unsubscribe still drops the feed.
+    await live.start()
+    client.unsub_fail = ProviderUnavailable("X")
+    await live.stop()
+    assert live.connected is False
+    # After stop, maintain may start again (the kill switch was turned back on).
+    client.unsub_fail = None
+    await live.maintain(market_open=True)
+    assert live.connected is True and len(client.feeds) == 3
+
+
+async def test_stop_during_start_discards_the_new_feed():
+    live, client, _, _, _, _ = make(["RELIANCE"])
+    gate = threading.Event()
+    orig = client.exchange_token
+
+    def slow(symbol):
+        gate.wait(2)
+        return orig(symbol)
+    client.exchange_token = slow
+    task = asyncio.create_task(live.start())
+    await asyncio.sleep(0.01)
+    await live.stop()
+    gate.set()
+    await task
+    assert live.connected is False
+    assert all(not f.subscribed for f in client.feeds)
+
+
+async def test_refuses_more_than_1000_symbols():
+    live, client, _, limiter, _, universe = make([f"S{i}" for i in range(MAX_SUBSCRIPTIONS + 1)])
+    with pytest.raises(ValueError):
+        await live.start()
+    assert client.feeds == [] and limiter.acquired == 0
+    universe[:] = universe[:MAX_SUBSCRIPTIONS]
+    await live.start()
+    assert len(client.feeds[0].sub_calls[0]) == MAX_SUBSCRIPTIONS
+
+
+def test_constants():
+    assert FRESH == dt.timedelta(seconds=10)
+    assert BACKOFF == (1, 2, 4, 8, 15)
+    assert MAX_SUBSCRIPTIONS == 1000
+    assert IST is not None
