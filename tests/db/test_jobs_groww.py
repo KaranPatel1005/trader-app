@@ -1,6 +1,7 @@
 """The feed kill switch (Decision 14) end to end: DailyJobs + FeedLoop(GrowwPrices) + DaySaver over a whole
 day with the feed switched off make no Groww call of any kind; switching it on resumes them. The SDK, the
 Keychain, the TOTP code, the storage and caffeinate are fakes; nothing reaches Groww or Supabase."""
+import asyncio
 import dataclasses
 import types
 from contextlib import asynccontextmanager
@@ -135,6 +136,13 @@ class Rig:
     async def step(self) -> None:
         await self.jobs.run_once()
         await self.feed.run_once()
+        await self.settle()
+
+    async def settle(self) -> None:
+        """Let the live feed's background upkeep (start, rebuild) finish, as the next seconds would."""
+        task = self.feed._source._upkeep
+        if task is not None:
+            await asyncio.wait({task}, timeout=5)
 
     def feed_calls(self) -> int:
         return sum(len(f.calls) for f in self.feeds)

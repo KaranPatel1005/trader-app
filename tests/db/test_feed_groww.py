@@ -1,4 +1,5 @@
 """FeedLoop with GrowwPrices, the "Prices delayed" signal and the Groww feed-health fields."""
+import asyncio
 import dataclasses
 import datetime as dt
 import logging
@@ -277,3 +278,40 @@ async def test_market_close_while_catching_up_drops_live_feed(svc, clock, provid
     clock.set(ist("2026-12-08 15:31"))
     await feed.run_once()
     assert live.maintained == [False] and live.snapshots == 0
+
+
+# ---- Final review F2: a hanging live-feed build does not hold up the step ------------------------------------
+
+
+class HangingLive(FakeLive):
+    """A live feed whose upkeep (the first start, or a rebuild) never finishes until released."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = asyncio.Event()
+        self.cancelled = 0
+
+    async def maintain(self, market_open: bool) -> None:
+        self.maintained.append(market_open)
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+
+
+async def test_feedloop_polls_hot_symbols_while_the_live_build_hangs(svc, clock, provider, learner, hub):
+    await svc.place(learner, limit_buy("c1", "HAL", 1, 3000.0))
+    inbox = hub.inbox("anyone")
+    live = HangingLive()
+    feed = FeedLoop(svc, provider, clock, 1.0, source=GrowwPrices(live, provider))
+    await asyncio.wait_for(feed.run_once(), 1)
+    provider._ltp_calls.clear()
+    for _ in range(6):
+        clock.advance(1)
+        await asyncio.wait_for(feed.run_once(), 1)
+    assert provider._ltp_calls == [["HAL"], ["HAL"]]  # every 3 s, as without a live feed
+    assert live.maintained == [True]  # one build in flight, not one per step
+    assert feed_events(inbox) == []  # never "Prices delayed"
+    await asyncio.wait_for(feed.close(), 1)  # shutdown cancels the hanging build
+    assert live.cancelled == 1 and live.stops == 1

@@ -94,6 +94,7 @@ class LiveFeed:
         self._gen = 0  # bumped by stop(); a start that sees it change throws its feed away
         self._tokens: dict[str, str] = {}  # symbol -> exchange token, kept across rebuilds
         self._lookup_failed: dict[str, dt.datetime] = {}
+        self._stuck: threading.Event | None = None  # set when a timed-out lookup's thread finally returns
         self._conn: _Conn | None = None  # the one live feed
         self._last_seen: dict[str, dt.datetime] = {}  # symbol -> tick time last returned
         self._last_data_at: dt.datetime | None = None
@@ -134,10 +135,17 @@ class LiveFeed:
             return await self._call(getattr(conn.feed, name), *args)
 
     async def _dispose(self, conn: _Conn) -> None:
-        """Best-effort unsubscribe of everything on the feed, then close it. Once per feed."""
+        """Best-effort unsubscribe of everything on the feed, then close it. Once per feed. In a task that is
+        being cancelled, only the close runs, in a worker thread that is not awaited."""
         if conn.closed:
             return
         conn.closed = True
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            # Cancelled (kill switch, shutdown) mid-start: no unsubscribe, close it off the loop and return
+            # now, so the cancel is never held up by up to 30 s of best-effort calls.
+            asyncio.get_running_loop().run_in_executor(None, _close_quietly, conn.feed)
+            return
         async with self._io:
             tokens = list(conn.subscribed.values())
             if tokens:
@@ -183,28 +191,56 @@ class LiveFeed:
 
     async def _resolve(self, client, symbols: list[str]) -> dict[str, str]:
         """Tokens for the symbols: cached, or one limiter slot and a lookup each. A failed lookup skips the
-        symbol (one warning for the batch); a rejected access token aborts."""
+        symbol (one warning for the batch); a rejected access token aborts.
+
+        The SDK's first lookup downloads the instrument list with no timeout, and every lookup retries that
+        download while it has not loaded. So a timed-out lookup, or any failure while nothing is cached yet,
+        stops the batch: the rest are marked failed (retried after LOOKUP_RETRY or on the next rebuild).
+        While a timed-out lookup's thread is still running, no new lookup starts, so at most one thread is
+        ever stuck in that download."""
         out: dict[str, str] = {}
         failed: list[str] = []
-        for s in symbols:
+        for i, s in enumerate(symbols):
             if s in self._tokens:
                 out[s] = self._tokens[s]
                 continue
+            if self._stuck is not None and not self._stuck.is_set():
+                failed.append("lookup still hung")
+                self._skip_lookups(symbols[i:])
+                break
             await self._limiter.acquire()
+            done = threading.Event()
+
+            def lookup(symbol=s, done=done):
+                try:
+                    return client.exchange_token(symbol)
+                finally:
+                    done.set()
             try:
-                tok = str(await self._call(client.exchange_token, s))
+                tok = str(await self._call(lookup))
             except TokenRejected:
                 self._session.on_rejected()
                 raise
             except Exception as e:
                 failed.append(_kind(e))
                 self._lookup_failed[s] = self._now()
+                if isinstance(e, TimeoutError):
+                    self._stuck = done
+                if isinstance(e, TimeoutError) or not self._tokens:
+                    self._skip_lookups(symbols[i + 1:])
+                    break
                 continue
             self._lookup_failed.pop(s, None)
             self._tokens[s] = out[s] = tok
         if failed:
             log.warning("live feed: %d token lookups failed (%s)", len(failed), failed[-1])
         return out
+
+    def _skip_lookups(self, symbols: list[str]) -> None:
+        now = self._now()
+        for s in symbols:
+            if s not in self._tokens:
+                self._lookup_failed[s] = now
 
     def _capped(self, wanted: list[str]) -> list[str]:
         if len(wanted) <= MAX_SUBSCRIPTIONS:

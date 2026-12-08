@@ -505,12 +505,13 @@ async def test_no_tokens_skips_make_feed_and_keeps_the_schedule(caplog):
     live, client, _, limiter, clock, _ = make(["RELIANCE", "TCS"])
     client.lookup_fail = {"RELIANCE": ProviderUnavailable("KeyError"), "TCS": ProviderUnavailable("KeyError")}
     await live.maintain(market_open=True)
-    assert client.built_at == [] and limiter.acquired == 2
+    # Nothing cached yet: the first failure stops the batch (F1), so TCS is not tried.
+    assert client.built_at == [] and limiter.acquired == 1
     assert caplog.text.count("no exchange tokens") == 1
     assert caplog.text.count("token lookups failed") == 1
     clock.advance(59)
     await live.maintain(market_open=True)
-    assert client.lookups == ["RELIANCE", "TCS"]
+    assert client.lookups == ["RELIANCE"]
     client.lookup_fail = {}
     clock.advance(1)
     await live.maintain(market_open=True)
@@ -550,3 +551,87 @@ def test_constants():
     assert BACKOFF == (1, 2, 4, 8, 15)
     assert MAX_SUBSCRIPTIONS == 1000
     assert IST is not None
+
+
+# ---- Final review F1: a hung or failing instrument download costs one lookup, not one per symbol -------------
+
+
+async def test_hung_lookups_cost_one_timeout_not_one_per_symbol(caplog):
+    caplog.set_level(logging.WARNING)
+    symbols = [f"S{i}" for i in range(10)]
+    live, client, _, limiter, clock, _ = make(symbols, call_timeout=0.05)
+    gate = threading.Event()
+    orig = client.exchange_token
+    entered = []
+
+    def hung(symbol):  # the SDK's instrument CSV download with no timeout, on a half-open socket
+        entered.append(symbol)
+        gate.wait(5)
+        return orig(symbol)
+    client.exchange_token = hung
+    try:
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await live.maintain(market_open=True)
+        assert loop.time() - t0 < 0.5  # one timeout, not ten
+        assert entered == ["S0"] and limiter.acquired == 1  # one lookup thread at most
+        assert client.built_at == [] and live.connected is False
+        assert "TimeoutError" in caplog.text
+        assert set(live._lookup_failed) == set(symbols)  # every symbol waits LOOKUP_RETRY
+        # While that thread is still stuck, a later rebuild starts no second lookup thread.
+        clock.advance(60)
+        await live.maintain(market_open=True)
+        assert entered == ["S0"]
+    finally:
+        gate.set()
+    # Once the stuck download returns, lookups go ahead again.
+    await _until(lambda: client.lookups == ["S0"])
+    clock.advance(180)
+    await live.maintain(market_open=True)
+    assert live.connected is True and entered[1:] == symbols
+
+
+async def test_cold_cache_failure_stops_the_batch_but_a_warm_cache_skips_one_symbol(caplog):
+    caplog.set_level(logging.WARNING)
+    live, client, _, limiter, _, _ = make(["RELIANCE", "TCS", "INFY"])
+    client.lookup_fail["RELIANCE"] = ProviderUnavailable("ConnectionError")
+    await live.start()  # nothing cached yet: the instrument list did not load, so the rest are not tried
+    assert client.lookups == ["RELIANCE"] and client.feeds == []
+    assert set(live._lookup_failed) == {"RELIANCE", "TCS", "INFY"}
+    # With a warm cache, an unknown symbol skips only itself.
+    live, client, _, _, _, _ = make(["RELIANCE", "TCS", "INFY"])
+    client.lookup_fail["TCS"] = ProviderUnavailable("KeyError")
+    await live.start()
+    assert client.lookups == ["RELIANCE", "TCS", "INFY"]
+    assert client.feeds[0].sub_calls == [[inst("2885"), inst("1594")]]
+
+
+# ---- Final review F2: an upkeep cancelled by the kill switch or shutdown still closes its feed, promptly -------
+
+
+async def test_cancelled_start_closes_its_new_feed_without_waiting(monkeypatch):
+    live, client, _, _, _, _ = make(["RELIANCE"])
+    client.sub_gate = threading.Event()
+    unsub_gate = threading.Event()
+    orig_unsub = FakeFeed.unsubscribe_ltp
+
+    def hanging_unsub(self, instruments):
+        unsub_gate.wait(5)
+        return orig_unsub(self, instruments)
+    monkeypatch.setattr(FakeFeed, "unsubscribe_ltp", hanging_unsub)
+    try:
+        task = asyncio.create_task(live.maintain(market_open=True))
+        await asyncio.to_thread(client.sub_started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 0.5)  # not held up by the (hanging) unsubscribe
+        assert live.connected is False
+        await _until(lambda: client.feeds[0].closed == 1)
+    finally:
+        client.sub_gate.set()
+        unsub_gate.set()
+    await live.stop()
+    client.check_closed(current_open=False)
+    # The lock was released: the next upkeep starts a new feed.
+    await live.maintain(market_open=True)
+    assert live.connected is True and len(client.feeds) == 2

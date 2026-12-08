@@ -235,3 +235,86 @@ def test_health_is_reduced_and_public(verifier):
         service.delayed_flag = True
         body = c.get("/health").json()
         assert (body["status"], body["delayed"]) == ("degraded", True)
+
+
+# ---- Final review F2: a live-feed (re)build never holds up batch-LTP polling ----------------------------------
+
+import asyncio  # noqa: E402
+
+
+class BlockingLive(FakeLive):
+    """A LiveFeed whose maintain (a start or rebuild) hangs until `gate` is set; counts runs in flight."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.gate = asyncio.Event()
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.cancelled = 0
+        self.finished = 0
+
+    async def maintain(self, market_open: bool) -> None:
+        self.maintained.append(market_open)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            await self.gate.wait()
+            self.finished += 1
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        finally:
+            self.in_flight -= 1
+
+
+async def test_hot_symbols_polled_while_a_rebuild_hangs():
+    clock = ManualClock(T0)
+    live = BlockingLive(clock)
+    prov = RecordingProvider()
+    src = GrowwPrices(live, prov)
+    applied, apply = recorder()
+    for _ in range(10):  # ten 1-second steps, each maintain then prices, as FeedLoop runs them
+        await asyncio.wait_for(src.maintain(clock.now(), True, True), 1)
+        await asyncio.wait_for(src.prices(clock.now(), ["HOT", "COLD"], {"HOT"}, apply), 1)
+        clock.advance(1)
+    assert [c for c in prov.calls if "HOT" in c] == [["HOT", "COLD"], ["HOT"], ["HOT"], ["HOT"]]
+    assert applied.count(("HOT", 100.0)) == 4
+    assert live.maintained == [True] and live.max_in_flight == 1  # single flight: no second build
+    live.gate.set()
+    await asyncio.sleep(0)
+    await src.maintain(clock.now(), True, True)  # the finished build makes room for the next upkeep
+    await asyncio.sleep(0)
+    assert live.maintained == [True, True] and live.finished == 2
+    await src.close()
+
+
+async def test_kill_switch_and_close_cancel_a_hanging_rebuild():
+    clock = ManualClock(T0)
+    live = BlockingLive(clock)
+    src = GrowwPrices(live, RecordingProvider())
+    await src.maintain(clock.now(), True, True)
+    assert live.in_flight == 1
+    await asyncio.wait_for(src.maintain(clock.now(), True, False), 1)  # the kill switch
+    assert live.cancelled == 1 and live.in_flight == 0 and live.stops == 1
+    await src.maintain(clock.now(), True, False)
+    assert live.maintained == [True] and live.stops == 1  # nothing runs while switched off
+    await src.maintain(clock.now(), True, True)
+    assert live.in_flight == 1
+    await asyncio.wait_for(src.close(), 1)  # shutdown: cancelled and awaited, never orphaned
+    assert live.cancelled == 2 and live.in_flight == 0 and live.stops == 2
+    assert src._upkeep is None
+
+
+async def test_a_failed_upkeep_is_logged_by_type_only(caplog):
+    clock = ManualClock(T0)
+    live = FakeLive(clock)
+
+    async def boom(market_open: bool) -> None:
+        raise ProviderUnavailable("Bearer s3cr3t")
+    live.maintain = boom
+    src = GrowwPrices(live, RecordingProvider())
+    await src.maintain(clock.now(), True, True)
+    await asyncio.sleep(0)
+    await src.maintain(clock.now(), True, True)
+    assert "ProviderUnavailable" in caplog.text and "s3cr3t" not in caplog.text
+    await src.close()

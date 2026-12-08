@@ -9,7 +9,8 @@ the close, and save a changed snapshot every 30 s. Prices only: there is no orde
 Prices come from a PriceSource (backend/market/sources.py): PollAll for the fake feed (the whole
 universe every step, as before) or GrowwPrices (live feed plus batch-LTP fallback). The source's
 `maintain` runs every step that is not catching up (it drops the live feed when the feed is
-switched off), and every step ends with the service's "Prices delayed" check. While catching up,
+switched off; a live-feed start or rebuild runs in the background, so polling goes on meanwhile),
+and every step ends with the service's "Prices delayed" check. While catching up,
 `maintain` runs only when the feed is off or the market closed, so a switch-off always drops the live
 feed but the feed is never started before the catch-up is done.
 """
