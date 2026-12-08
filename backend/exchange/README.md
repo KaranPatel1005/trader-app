@@ -11,7 +11,8 @@ ex = Exchange(config, clock, new_id, state=state_from_dict(saved) if saved else 
 ## Rules for the host (Plans 2 and 3)
 
 1. **One writer.** Hold one lock (or run on one task) around each call: `open_wallet`,
-   `place`, `modify`, `cancel`, `on_tick`, `on_time`, `catch_up`/`catch_up_many`, `prune`.
+   `place`, `modify`, `cancel`, `on_tick`, `on_time`, `catch_up`/`catch_up_many`, `prune`,
+   `retire_wallet`, `remove_user`, `apply_split`.
    Serialise the returned `Changes` **before** releasing the lock. A `Changes` holds the
    engine's live `Order`/`Wallet`/`Position`/`Holding` objects, which the next call changes.
 2. **Ids.** `new_id(prefix)` must return an id that is unique forever, across restarts. Use
@@ -45,6 +46,34 @@ ex = Exchange(config, clock, new_id, state=state_from_dict(saved) if saved else 
    `client_order_id` only among the orders still in the state. Plan 2 must keep a unique
    constraint on `(user_id, client_order_id)` in Postgres and answer a retry of a pruned id
    from the database.
+
+## Host operations
+
+Three calls change the state outside trading. Hold the same lock, and save the snapshot after
+each, like any other call. None of them advance the date mark or close days, and each runs
+all its checks before it changes anything, so a refusal changes nothing.
+
+- `retire_wallet(wallet_id)`: the **reset**. Removes the wallet and all its orders (the host
+  keeps them in the database), then the host opens a new wallet. Returns `None` on success,
+  or `"Close open orders and positions first"` while the wallet has an OPEN order, a position
+  or a holding. Raises `ValueError` for an unknown wallet.
+- `remove_user(user_id)`: **delete user**. Removes every wallet of the user and every order,
+  position and holding that has that user_id or belongs to one of those wallets (including
+  other users' rejected "Not your wallet" orders on them). Returns how many wallets it
+  removed. `order_seq`, ticks and the day sets are untouched.
+- `apply_split(symbol, num, den, now)`: an **admin split or bonus**, run while the market is
+  closed. Every lot of every holding of the symbol gets `qty*num//den` shares at
+  `round(price*den/num, 2)`, keeping its charges, time and buy fill id; the last tick's price
+  is scaled to the nearest tick. Raises `ValueError` for a symbol outside the universe, a
+  `num`/`den` that is not an int from 1 to 1000, or `num == den`. Otherwise it refuses with
+  `result=None` and one note (the date is before the mark, the market is open, the symbol has
+  OPEN orders or intraday positions, or a lot would get part shares or more than `MAX_QTY`
+  shares). On success, `Changes.holdings` lists the changed holdings.
+
+Each `Trade` carries its entry: `opened_at` (when the closed lot's buy filled) and
+`buy_fill_id` (that buy fill's id), from the FIFO lot it closes. A sell that spans several
+lots yields one trade per lot. Lots keep `buy_fill_id` in the saved state; a lot saved
+without it loads with `""`.
 
 ## Files
 

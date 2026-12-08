@@ -6,7 +6,7 @@ from datetime import date, datetime
 from typing import Callable
 
 from engine.calendar import SessionClock
-from engine.core import IST
+from engine.core import IST, round_half_tick
 
 from backend.exchange.charges import leg_charges
 from backend.exchange.models import (
@@ -567,7 +567,7 @@ class Exchange:
         if held is None:
             cls = Position if order.product == Product.MIS else Holding
             held = book[key] = cls(order.wallet_id, order.user_id, order.symbol)
-        held.lots.append(Lot(order.qty, price, charges["total"], tick.at))
+        held.lots.append(Lot(order.qty, price, charges["total"], tick.at, fill_id))
         fill = self._record_fill(fill_id, order, tick, price, charges, source)
         return Changes(orders=[order], fills=[fill], wallets=[wallet],
                        **self._book_changes(order.product, held))
@@ -603,7 +603,8 @@ class Exchange:
             trades.append(Trade(trade_ids[len(trades)], order.user_id, order.wallet_id,
                                 order.symbol,
                                 order.product, take, lot.price, price, buy_c, sell_c, gross,
-                                round(gross - buy_c - sell_c, 2), fill.id, tick.at))
+                                round(gross - buy_c - sell_c, 2), fill.id, tick.at,
+                                lot.at, lot.buy_fill_id))
             lot.charges = round(lot.charges - buy_c, 2)
             lot.qty -= take
             if lot.qty == 0:
@@ -732,6 +733,91 @@ class Exchange:
         for oid in gone:
             del st.orders[oid]
         return len(gone)
+
+    # ---- host operations -----------------------------------------------------------
+    # None of these advance the date mark or close days. Every check runs before any change,
+    # so a refusal changes nothing.
+
+    def retire_wallet(self, wallet_id: str) -> str | None:
+        """Remove a finished wallet and all its orders (the host's reset). Returns None on
+        success, or "Close open orders and positions first" (nothing changed) while the
+        wallet has an OPEN order, a position or a holding. Raises ValueError for an unknown
+        wallet."""
+        st = self._state
+        if not _hashable(wallet_id) or wallet_id not in st.wallets:
+            raise ValueError(f"Unknown wallet {wallet_id!r}")
+        if (any(o.wallet_id == wallet_id and o.status == Status.OPEN
+                for o in st.orders.values())
+                or any(w == wallet_id for w, _ in st.positions)
+                or any(w == wallet_id for w, _ in st.holdings)):
+            return "Close open orders and positions first"
+        for oid in [oid for oid, o in st.orders.items() if o.wallet_id == wallet_id]:
+            del st.orders[oid]
+        del st.wallets[wallet_id]
+        return None
+
+    def remove_user(self, user_id: str) -> int:
+        """Remove every wallet of `user_id` and every order, position and holding that has
+        that user_id or belongs to one of those wallets (the host's delete user). Returns how
+        many wallets it removed. order_seq, ticks and the day sets are untouched."""
+        st = self._state
+        wallets = {wid for wid, w in st.wallets.items() if w.user_id == user_id}
+        for oid in [oid for oid, o in st.orders.items()
+                    if o.user_id == user_id or o.wallet_id in wallets]:
+            del st.orders[oid]
+        for book in (st.positions, st.holdings):
+            for key in [k for k, held in book.items()
+                        if held.user_id == user_id or held.wallet_id in wallets]:
+                del book[key]
+        for wid in wallets:
+            del st.wallets[wid]
+        return len(wallets)
+
+    def apply_split(self, symbol: str, num: int, den: int, now: datetime) -> Changes:
+        """Apply a num:den split or bonus to every holding of `symbol` (the host's admin
+        split/bonus): each lot gets qty*num//den shares at round(price*den/num, 2), keeping
+        its charges, time and buy fill; the last tick's ltp is scaled the same way.
+
+        Raises ValueError for a symbol outside the universe, or num/den that is not an int
+        between 1 and 1000, or num == den. Refuses (result None, one note, nothing changed)
+        when the date is before the mark, the market is open, the symbol has OPEN orders or
+        MIS positions, or any lot would get part shares or more than MAX_QTY."""
+        now = self._require_aware(now)
+        if not self._known_symbol(symbol):
+            raise ValueError(f"Symbol not in the playground list: {symbol!r}")
+        for name, v in (("num", num), ("den", den)):
+            if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 1000:
+                raise ValueError(f"{name} must be a whole number between 1 and 1000")
+        if num == den:
+            raise ValueError("num and den must differ")
+        st = self._state
+        holdings = [h for (_, s), h in st.holdings.items() if s == symbol]
+        lots = [lot for h in holdings for lot in h.lots]
+        if self._before_mark(now):
+            note = "The exchange has moved past that date"
+        elif self._clock.is_open(now):
+            note = "Market is open"
+        elif any(o.status == Status.OPEN and o.symbol == symbol for o in st.orders.values()):
+            note = f"Close open orders in {symbol} first"
+        elif any(s == symbol for _, s in st.positions):
+            note = f"Intraday positions in {symbol} are still open"
+        elif any(lot.qty * num % den for lot in lots):
+            note = "This ratio would leave part shares"
+        elif any(lot.qty * num // den > MAX_QTY for lot in lots):
+            note = "This ratio would make a holding too large"
+        else:
+            note = None
+        if note is not None:
+            return Changes(notes=[note])
+        for lot in lots:
+            lot.qty = lot.qty * num // den
+            lot.price = round(lot.price * den / num, 2)
+        last = st.last_ticks.get(symbol)
+        if last is not None:
+            ltp = round_half_tick(last.ltp * den / num, self._config.tick)
+            st.last_ticks[symbol] = PriceTick(symbol, ltp, last.at)
+        return Changes(holdings=holdings,
+                       notes=[f"Applied {num}:{den} to {symbol} for {len(holdings)} holdings"])
 
     def _close_earlier_days(self, now: datetime) -> Changes:
         """Close earlier unclosed days; scanned at most once per calendar date of `now`."""

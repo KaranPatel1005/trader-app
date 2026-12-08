@@ -12,7 +12,7 @@ from backend.exchange import (
     state_from_dict, state_to_dict,
 )
 from engine.core import Bar
-from tests.exchange.conftest import ist
+from tests.helpers import ist
 
 DAY = "2026-12-08"
 SYMBOLS = ("HAL", "INFY", "TCS")

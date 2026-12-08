@@ -8,7 +8,7 @@ from backend.exchange.exchange import Exchange
 from backend.exchange.models import Changes, Lot, Position, PriceTick, Side, Status
 from backend.exchange.rules import sell_fill
 from engine.calendar import SessionClock
-from tests.exchange.conftest import ist
+from tests.helpers import ist
 
 DAY = "2026-12-08"
 T0 = ist(f"{DAY} 10:00")

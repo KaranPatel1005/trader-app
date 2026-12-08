@@ -1,0 +1,72 @@
+"""Orders and the market snapshot."""
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from backend.auth.deps import User, current_user
+from backend.exchange.exchange import SQUAREOFF_PREFIX
+
+router = APIRouter()
+
+
+class OrderIn(BaseModel):
+    # Strict: no bools or numeric strings for qty and prices (an int price is still accepted).
+    model_config = ConfigDict(strict=True)
+    client_order_id: Annotated[str, Field(min_length=1, max_length=64,
+                                          pattern=r"^[A-Za-z0-9_-]+$")]
+    symbol: Annotated[str, Field(pattern=r"^[A-Z0-9&_-]{1,32}$")]
+    side: str
+    product: str
+    type: str
+    qty: int
+    limit_price: float | None = None
+    trigger_price: float | None = None
+
+    @field_validator("client_order_id")
+    @classmethod
+    def _not_square_off(cls, v: str) -> str:
+        if v.startswith(SQUAREOFF_PREFIX):
+            raise ValueError("Invalid order id")
+        return v
+
+
+class ModifyIn(BaseModel):
+    model_config = ConfigDict(strict=True)
+    qty: int | None = None
+    limit_price: float | None = None
+    trigger_price: float | None = None
+
+
+@router.post("/orders", status_code=201)
+async def place(body: OrderIn, request: Request, response: Response,
+                user: User = Depends(current_user)) -> dict:
+    row, created = await request.app.state.service.place(user.id, body.model_dump())
+    response.status_code = 201 if created else 200
+    return row
+
+
+@router.patch("/orders/{order_id}")
+async def modify(order_id: uuid.UUID, body: ModifyIn, request: Request,
+                 user: User = Depends(current_user)) -> dict:
+    return await request.app.state.service.modify(
+        user.id, str(order_id), qty=body.qty, limit_price=body.limit_price,
+        trigger_price=body.trigger_price)
+
+
+@router.delete("/orders/{order_id}")
+async def cancel(order_id: uuid.UUID, request: Request,
+                 user: User = Depends(current_user)) -> dict:
+    return await request.app.state.service.cancel(user.id, str(order_id))
+
+
+@router.get("/market")
+async def market(request: Request, user: User = Depends(current_user)) -> dict:
+    return request.app.state.service.market()
+
+
+@router.get("/market/{symbol}/candles")
+async def candles(symbol: str, request: Request, user: User = Depends(current_user)) -> list:
+    service = request.app.state.service
+    return await service.candles(symbol, service.clock.now().date())

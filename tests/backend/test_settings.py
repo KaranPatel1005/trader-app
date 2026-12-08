@@ -1,0 +1,40 @@
+import pytest
+from pydantic import ValidationError
+
+from backend.settings import Settings, default_universe
+
+
+def test_reads_env(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@h:5432/db")
+    s = Settings(_env_file=None)
+    assert s.database_url.get_secret_value().endswith("/db")
+    assert "pw" not in repr(s) and "pw" not in str(s.model_dump())
+
+
+def test_require_names_missing_env_vars(monkeypatch):
+    for k in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_SECRET_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    with pytest.raises(RuntimeError, match="DATABASE_URL, SUPABASE_URL"):
+        Settings(_env_file=None).require("database_url", "supabase_url")
+
+
+def test_naive_dev_clock_rejected(monkeypatch):
+    monkeypatch.setenv("DEV_CLOCK_START", "2026-12-08T10:00:00")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+def test_default_universe():
+    u = default_universe()
+    assert len(u) == 100 == len(set(u)) and {"M&M", "BAJAJ-AUTO", "TCS"} <= set(u)
+    assert all(s and "|" not in s and s == s.upper() for s in u)
+
+
+def test_require_treats_empty_and_blank_as_missing(monkeypatch):
+    for k in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_SECRET_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    s = Settings(_env_file=None, database_url="", supabase_url="  ",
+                 supabase_secret_key=" \t")
+    with pytest.raises(RuntimeError, match="DATABASE_URL, SUPABASE_URL, SUPABASE_SECRET_KEY"):
+        s.require("database_url", "supabase_url", "supabase_secret_key")
+    Settings(_env_file=None, database_url="postgresql://x@h/db").require("database_url")

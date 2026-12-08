@@ -101,6 +101,7 @@ class Lot:
     price: float
     charges: float  # remaining buy-leg charges for this lot
     at: datetime  # when the buy filled (required: dates the lot for the square-off)
+    buy_fill_id: str = ""  # id of the buy fill that opened the lot ("" in an older save)
 
 
 @dataclass
@@ -155,6 +156,8 @@ class Trade:
     net: float
     sell_fill_id: str
     closed_at: datetime
+    opened_at: datetime  # `at` of the FIFO lot this trade closes (the buy fill's time)
+    buy_fill_id: str  # buy_fill_id of that lot
 
 
 @dataclass

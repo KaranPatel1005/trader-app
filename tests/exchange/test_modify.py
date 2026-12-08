@@ -6,7 +6,7 @@ import pytest
 from backend.exchange.exchange import Exchange, MIS_ENTRY_CLOSED, MIS_SQUARING_OFF
 from backend.exchange.models import PriceTick, Status
 from backend.exchange.serialize import state_to_dict
-from tests.exchange.conftest import ist
+from tests.helpers import ist
 
 DAY = "2026-12-08"
 

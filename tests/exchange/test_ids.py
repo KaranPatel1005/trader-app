@@ -6,7 +6,7 @@ import pytest
 from backend.exchange.exchange import Exchange
 from backend.exchange.models import PriceTick, Status
 from backend.exchange.serialize import state_from_dict, state_to_dict
-from tests.exchange.conftest import ist
+from tests.helpers import ist
 
 T = ist("2026-12-08 10:00")
 

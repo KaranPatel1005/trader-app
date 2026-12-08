@@ -7,7 +7,8 @@ import pytest
 from backend.exchange.charges import INTRADAY, leg_charges
 from backend.exchange.exchange import Exchange
 from backend.exchange.models import OrderRequest, OrderType, PriceTick, Product, Side, Status
-from tests.exchange.conftest import ist
+from engine.calendar import SessionClock
+from tests.helpers import ist
 
 
 @pytest.fixture
@@ -41,8 +42,11 @@ def test_duplicate_client_id_returns_same_order(setup, req):
     assert len(ex.state.orders) == 1
 
 
-def test_rejects_when_calendar_missing(setup, req):
-    ex, _ = setup()
+def test_rejects_when_calendar_missing(config, ids, req):
+    # A fixed 2026-only calendar, so the test does not depend on the shipped holidays file.
+    ex = Exchange(config, SessionClock({"2026-12-25": "Christmas"}), ids)
+    ex.open_wallet("u1", 100000, ist("2026-12-08 09:00"))
+    ex.state.last_ticks["TCS"] = PriceTick("TCS", 3900.0, ist("2026-12-08 10:00"))
     o = ex.place(req("c1", "TCS", "BUY", "MIS", "LIMIT", 1, limit=3890.0), ist("2027-01-04 10:00")).result
     assert o.status == Status.REJECTED
     assert o.reject_reason == "Trading calendar for 2027 is not loaded"

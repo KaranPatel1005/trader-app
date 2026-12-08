@@ -6,7 +6,7 @@ from backend.exchange.charges import DELIVERY, INTRADAY, leg_charges
 from backend.exchange.exchange import Exchange
 from backend.exchange.models import Changes, PriceTick, Side, Status
 from backend.exchange.rules import buy_fill, sell_fill
-from tests.exchange.conftest import ist
+from tests.helpers import ist
 
 T0 = ist("2026-12-08 10:00")
 
