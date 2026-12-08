@@ -1,5 +1,5 @@
 """The production server: build_app wires the real pieces; `python -m backend.main` serves it on
-127.0.0.1:8000.
+127.0.0.1:8000. The port is bound first, so a busy port exits before anything starts.
 
 FEED=fake runs the fake provider. FEED=groww wires the Groww session (TOTP login from the Keychain, on
 login only), the shared 8/s 250/min limiter, the prices-only provider, the live feed with batch-LTP
@@ -15,6 +15,7 @@ feed, stops keep-awake and closes the pool and the HTTP clients.
 """
 import asyncio
 import logging
+import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -239,10 +240,32 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
+def bind_port(host: str, port: int) -> socket.socket:
+    """Binds and listens on host:port, or exits. main() calls it before the app is even built: uvicorn
+    binds only after the lifespan has started (DB, catch-up, DailyJobs' Groww login), so a busy port
+    under launchd's KeepAlive would otherwise be a restart loop that logs in on every restart."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as uvicorn: TIME_WAIT never blocks a restart
+    try:
+        sock.bind((host, port))
+        sock.listen(2048)
+    except OSError as e:
+        sock.close()
+        log.error("%s:%d is in use (%s); is another backend running? Not starting.",
+                  host, port, type(e).__name__)
+        raise SystemExit(1) from None
+    return sock
+
+
 def main() -> None:
     settings = Settings()
     setup_logging(settings)
-    uvicorn.run(build_app(settings), host=HOST, port=PORT, log_config=None)
+    sock = bind_port(HOST, PORT)
+    try:
+        config = uvicorn.Config(build_app(settings), log_config=None)
+        uvicorn.Server(config).run(sockets=[sock])
+    finally:
+        sock.close()
 
 
 if __name__ == "__main__":

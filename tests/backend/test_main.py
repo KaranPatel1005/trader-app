@@ -167,15 +167,47 @@ def test_main_runs_uvicorn_without_its_log_config(monkeypatch):
     monkeypatch.setattr(main_mod, "setup_logging", lambda s: seen.setdefault("logging", s))
     monkeypatch.setattr(main_mod, "build_app", lambda s: seen.setdefault("app", ("app", s)))
 
-    def run(app, **kw):
-        seen["run"] = (app, kw)
+    class Server:
+        def __init__(self, config):
+            seen["config"] = config
 
-    monkeypatch.setattr(main_mod.uvicorn, "run", run)
+        def run(self, sockets=None):
+            seen["sockets"] = sockets
+            seen["listening"] = [s.getsockname() for s in sockets]
+
+    monkeypatch.setattr(main_mod.uvicorn, "Server", Server)
+    monkeypatch.setattr(main_mod, "PORT", 0)  # any free port: the real 8000 may be in use
     monkeypatch.setattr(main_mod, "Settings", lambda: _base())
     main_mod.main()
-    app, kw = seen["run"]
-    assert app == seen["app"] and app[1] is seen["logging"]
-    assert kw == {"host": "127.0.0.1", "port": 8000, "log_config": None}
+    config = seen["config"]
+    assert config.app == seen["app"] and config.app[1] is seen["logging"]
+    assert config.log_config is None
+    assert seen["listening"][0][0] == "127.0.0.1"
+    assert all(s.fileno() == -1 for s in seen["sockets"])  # closed once the server returns
+
+
+def test_busy_port_exits_before_the_app_is_built_or_started(monkeypatch, caplog):
+    """F3: the port is bound before the lifespan, so a busy port never reaches a Groww login or the DB."""
+    import socket
+
+    taken = socket.socket()
+    taken.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as another backend would
+    taken.bind(("127.0.0.1", 0))
+    taken.listen()
+    try:
+        seen = []
+        monkeypatch.setattr(main_mod, "setup_logging", lambda s: None)
+        monkeypatch.setattr(main_mod, "build_app", lambda s: seen.append("build_app"))
+        monkeypatch.setattr(main_mod.uvicorn, "Server", lambda config: seen.append("server"))
+        monkeypatch.setattr(main_mod, "PORT", taken.getsockname()[1])
+        monkeypatch.setattr(main_mod, "Settings", lambda: _base())
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as e:
+            main_mod.main()
+        assert e.value.code not in (0, None)
+        assert seen == []
+        assert "in use" in caplog.text
+    finally:
+        taken.close()
 
 
 # ---- Task 7 fix round 1: startup gating and bounded shutdown -----------------------------------
