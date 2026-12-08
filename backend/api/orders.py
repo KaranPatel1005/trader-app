@@ -3,7 +3,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.auth.deps import User, current_user
 from backend.exchange.exchange import SQUAREOFF_PREFIX
@@ -12,6 +12,8 @@ router = APIRouter()
 
 
 class OrderIn(BaseModel):
+    # Strict: no bools or numeric strings for qty and prices (an int price is still accepted).
+    model_config = ConfigDict(strict=True)
     client_order_id: Annotated[str, Field(min_length=1, max_length=64,
                                           pattern=r"^[A-Za-z0-9_-]+$")]
     symbol: Annotated[str, Field(pattern=r"^[A-Z0-9&_-]{1,32}$")]
@@ -31,6 +33,7 @@ class OrderIn(BaseModel):
 
 
 class ModifyIn(BaseModel):
+    model_config = ConfigDict(strict=True)
     qty: int | None = None
     limit_price: float | None = None
     trigger_price: float | None = None

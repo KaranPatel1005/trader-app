@@ -1,4 +1,5 @@
 """Learner HTTP routes on a stub service (no database)."""
+import logging
 import uuid
 
 import pytest
@@ -190,3 +191,60 @@ def test_calendar_warning_only_from_december(client, service):
         "Trading calendar for 2027 is not loaded")
     service.session = SessionClock({**HOLIDAYS_2026, "2027-01-26": "Republic Day"})
     assert client.get("/health").json()["calendar_warning"] is None
+
+
+def test_unhandled_error_500_with_cors_and_nothing_logged(verifier, make_token, caplog):
+    service = StubService()
+    service.fail = RuntimeError("SENTINEL-internal-detail")
+    app = make_app(verifier, service=service)
+    auth = {"Authorization": f"Bearer {make_token('u1')}", "Origin": WEB_ORIGIN}
+    # raise_server_exceptions=True: the error must not escape the app (uvicorn would log the
+    # traceback, message included).
+    with caplog.at_level(logging.DEBUG), TestClient(app) as c:
+        r = c.post("/orders", json=LIMIT, headers=auth)
+        evil = c.post("/orders", json=LIMIT, headers={**auth, "Origin": "https://evil.example"})
+    assert (r.status_code, r.json()) == (500, {"detail": "Internal error"})
+    assert r.headers["access-control-allow-origin"] == WEB_ORIGIN
+    assert evil.status_code == 500 and "access-control-allow-origin" not in evil.headers
+    assert "SENTINEL" not in r.text and "SENTINEL" not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_validation_error_is_plain_and_never_echoes_input(client, auth, service):
+    r = client.post("/orders", json={**LIMIT, "qty": "SENTINEL-5"}, headers=auth)
+    assert (r.status_code, r.json()) == (422, {"detail": "Invalid request: qty"})
+    assert "SENTINEL" not in r.text
+    r = client.post("/orders", content=b"{not json SENTINEL", headers={
+        **auth, "Content-Type": "application/json"})
+    assert r.status_code == 422 and "SENTINEL" not in r.text
+    assert r.json()["detail"].startswith("Invalid request")
+    r = client.delete("/orders/SENTINEL", headers=auth)
+    assert (r.status_code, r.json()) == (422, {"detail": "Invalid request: order_id"})
+    assert service.calls == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("qty", True), ("qty", "5"), ("qty", 5.0), ("limit_price", True), ("limit_price", "3800"),
+    ("trigger_price", False)])
+def test_order_numbers_are_strict(client, auth, service, field, value):
+    r = client.post("/orders", json={**LIMIT, field: value}, headers=auth)
+    assert r.status_code == 422
+    oid = client.post("/orders", json=LIMIT, headers=auth).json()["id"]
+    r = client.patch(f"/orders/{oid}", json={field: value}, headers=auth)
+    assert r.status_code == 422
+    assert [c[0] for c in service.calls] == ["place"]
+
+
+def test_integer_price_still_accepted(client, auth):
+    r = client.post("/orders", json={**LIMIT, "limit_price": 3800}, headers=auth)
+    assert r.status_code == 201 and r.json()["limit_price"] == 3800
+
+
+def test_api_docs_only_in_dev(verifier):
+    with TestClient(make_app(verifier)) as c:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert c.get(path).status_code == 404, path
+    dev = make_app(verifier, dev_clock_start="2026-12-08T10:00:00+05:30")
+    with TestClient(dev) as c:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert c.get(path).status_code == 200, path
