@@ -170,11 +170,15 @@ async def fresh_link(invite_id: uuid.UUID, request: Request,
 async def revoke(invite_id: uuid.UUID, request: Request,
                  user: User = Depends(require_admin)) -> dict:
     """Revoke the invite. An invited user who never accepted is deleted from Supabase first, so
-    a failed delete changes nothing and the call can be repeated."""
+    a failed delete changes nothing and the call can be repeated; the deleted user's WebSockets
+    are closed. An invite that points at the caller's own account is refused."""
     state = request.app.state
     row = await _invite_or_404(state.db, invite_id)
+    if row["user_id"] is not None and str(row["user_id"]) == user.id:
+        raise HTTPException(409, NOT_SELF)
     if row["accepted_at"] is None and row["user_id"] is not None:
         await state.admin.delete_user(row["user_id"])
+        await state.hub.disconnect_user(str(row["user_id"]), 4403, "Account removed")
     async with state.db.transaction() as conn:
         row = await store.revoke_invite(conn, row["id"])
         await store.audit(conn, user.id, "invite.revoke", row["id"],

@@ -1,4 +1,6 @@
 """The WebSocket on a stub service and a real Hub (no database)."""
+from contextlib import contextmanager
+
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -38,12 +40,14 @@ def closed_with(ws) -> tuple[int, str]:
     return e.value.code, e.value.reason
 
 
+@contextmanager
 def signed_in(client, token):
-    """Open a socket, sign in, read the ready message; returns the session (still open)."""
-    ws = client.websocket_connect("/ws", headers=ORIGIN).__enter__()
-    ws.send_json({"type": "auth", "token": token})
-    assert ws.receive_json() == {"type": "ready"}
-    return ws
+    """Open a socket, sign in and read the ready message; the socket closes when the block
+    ends (even if an assertion in it fails)."""
+    with client.websocket_connect("/ws", headers=ORIGIN) as ws:
+        ws.send_json({"type": "auth", "token": token})
+        assert ws.receive_json() == {"type": "ready"}
+        yield ws
 
 
 @pytest.mark.parametrize("headers", [{"origin": "https://evil.example"}, {}])
@@ -89,76 +93,91 @@ def test_ws_disabled_4403(client, make_token, hub):
 
 
 def test_ws_watch_gets_prices_for_watched_only(client, hub, make_token):
-    ws = signed_in(client, make_token("u1"))
-    ws.send_json({"type": "watch", "symbols": ["TCS", "NOPE", "INFY", "TCS", 7]})
-    assert ws.receive_json() == {"type": "watching", "symbols": ["TCS", "INFY"]}
-    # the current price of each watched symbol that has one (INFY has none yet)
-    assert ws.receive_json() == {"type": "price", "symbol": "TCS", "ltp": 3900.0,
-                                 "at": T0.isoformat()}
-    client.portal.call(hub.publish_price, "HAL", 4010.0, T0)
-    client.portal.call(hub.publish_price, "INFY", 1501.0, T0)
-    assert ws.receive_json() == {"type": "price", "symbol": "INFY", "ltp": 1501.0,
-                                 "at": T0.isoformat()}
-    ws.__exit__(None, None, None)
+    with signed_in(client, make_token("u1")) as ws:
+        ws.send_json({"type": "watch", "symbols": ["TCS", "NOPE", "INFY", "TCS", 7]})
+        assert ws.receive_json() == {"type": "watching", "symbols": ["TCS", "INFY"]}
+        # the current price of each watched symbol that has one (INFY has none yet)
+        assert ws.receive_json() == {"type": "price", "symbol": "TCS", "ltp": 3900.0,
+                                     "at": T0.isoformat()}
+        client.portal.call(hub.publish_price, "HAL", 4010.0, T0)
+        client.portal.call(hub.publish_price, "INFY", 1501.0, T0)
+        assert ws.receive_json() == {"type": "price", "symbol": "INFY", "ltp": 1501.0,
+                                     "at": T0.isoformat()}
 
 
 def test_ws_watch_keeps_first_50(verifier, hub, make_token):
     service = StubService(universe=[f"S{i:02d}" for i in range(60)])
     service.prices = {}
     with _client(verifier, service, hub) as c:
-        ws = signed_in(c, make_token("u1"))
-        ws.send_json({"type": "watch", "symbols": ["NOPE"] + service.universe})
-        assert ws.receive_json() == {"type": "watching", "symbols": service.universe[:50]}
-        ws.__exit__(None, None, None)
+        with signed_in(c, make_token("u1")) as ws:
+            ws.send_json({"type": "watch", "symbols": ["NOPE"] + service.universe})
+            assert ws.receive_json() == {"type": "watching", "symbols": service.universe[:50]}
 
 
 @pytest.mark.parametrize("message", [{"type": "nope"}, {"type": "auth", "token": "x"},
                                      {"type": "watch", "symbols": "TCS"}, "hello"])
 def test_ws_other_message_4400(client, make_token, hub, message):
-    ws = signed_in(client, make_token("u1"))
-    ws.send_json(message)
-    assert closed_with(ws) == (4400, "Bad message")
-    ws.__exit__(None, None, None)
+    with signed_in(client, make_token("u1")) as ws:
+        ws.send_json(message)
+        assert closed_with(ws) == (4400, "Bad message")
 
 
 def test_ws_user_gets_only_own_events(client, hub, make_token):
-    a = signed_in(client, make_token("u1"))
-    b = signed_in(client, make_token("u2"))
-    client.portal.call(hub.publish_user_events, {"u1": [{"type": "order", "n": 1}]})
-    client.portal.call(hub.publish_user_events, {"u2": [{"type": "order", "n": 2}]})
-    assert a.receive_json() == {"type": "order", "n": 1}
-    assert b.receive_json() == {"type": "order", "n": 2}
-    a.__exit__(None, None, None)
-    b.__exit__(None, None, None)
+    with signed_in(client, make_token("u1")) as a, signed_in(client, make_token("u2")) as b:
+        # u2's event goes out first: a's first message must still be u1's own.
+        client.portal.call(hub.publish_user_events, {"u2": [{"type": "order", "n": 2}]})
+        client.portal.call(hub.publish_user_events, {"u1": [{"type": "order", "n": 1}]})
+        assert a.receive_json() == {"type": "order", "n": 1}
+        assert b.receive_json() == {"type": "order", "n": 2}
 
 
 def test_ws_closes_at_token_expiry(client, make_token, hub):
-    ws = signed_in(client, make_token("u1", exp=2))
-    assert closed_with(ws) == (4401, "Token expired")
-    ws.__exit__(None, None, None)
+    with signed_in(client, make_token("u1", exp=2)) as ws:
+        assert closed_with(ws) == (4401, "Token expired")
     assert hub._subs == set()
 
 
 def test_ws_disconnect_user_closes_4403(client, make_token, hub):
-    ws = signed_in(client, make_token("u1"))
-    client.portal.call(hub.disconnect_user, "u1", 4403, "Account removed")
-    assert closed_with(ws) == (4403, "Account removed")
-    ws.__exit__(None, None, None)
+    with signed_in(client, make_token("u1")) as ws:
+        client.portal.call(hub.disconnect_user, "u1", 4403, "Account removed")
+        assert closed_with(ws) == (4403, "Account removed")
 
 
 def test_ws_close_is_idempotent(client, make_token, hub):
-    ws = signed_in(client, make_token("u1"))
-    (sub,) = hub._subs
-    client.portal.call(sub.close, 4403, "Account removed")
-    client.portal.call(sub.close, 4403, "Account removed")  # already closed: a no-op
-    assert closed_with(ws) == (4403, "Account removed")
-    ws.__exit__(None, None, None)
+    with signed_in(client, make_token("u1")) as ws:
+        (sub,) = hub._subs
+        client.portal.call(sub.close, 4403, "Account removed")
+        client.portal.call(sub.close, 4403, "Account removed")  # already closed: a no-op
+        assert closed_with(ws) == (4403, "Account removed")
     client.portal.call(sub.close, 1000, "again")  # after the route has ended too
     assert hub._subs == set()
 
 
 def test_ws_client_leaving_unregisters(client, make_token, hub):
-    ws = signed_in(client, make_token("u1"))
-    assert len(hub._subs) == 1
-    ws.__exit__(None, None, None)
+    with signed_in(client, make_token("u1")):
+        assert len(hub._subs) == 1
     assert hub._subs == set()
+
+
+class FlipProfiles:
+    """The first get() answers an enabled user; later ones answer `later` (an admin disabled or
+    removed the account while the socket was signing in)."""
+
+    def __init__(self, later):
+        self.later = later
+        self.calls = 0
+
+    async def get(self, user_id: str):
+        self.calls += 1
+        return user(user_id) if self.calls == 1 else self.later
+
+
+@pytest.mark.parametrize("later,reason", [(user("u1", disabled=True), "Account disabled"),
+                                          (None, "Account not set up")])
+def test_ws_profile_rechecked_after_joining_the_hub(verifier, service, hub, make_token,
+                                                     later, reason):
+    app = make_app(verifier, service=service, hub=hub)
+    app.state.profiles = profiles = FlipProfiles(later)
+    with TestClient(app) as c, signed_in(c, make_token("u1")) as ws:
+        assert closed_with(ws) == (4403, reason)
+    assert profiles.calls == 2 and hub._subs == set()

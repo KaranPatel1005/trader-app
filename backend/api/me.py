@@ -2,7 +2,7 @@
 import dataclasses
 import math
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from backend.auth.deps import User, current_user
@@ -53,6 +53,8 @@ async def accept_disclaimer(request: Request, user: User = Depends(current_user)
     async with db.transaction() as conn:
         await store.set_disclaimer(conn, user.id, service.clock.now())
         profile = await store.get_profile(conn, user.id)
+    if profile is None:  # removed since current_user read it
+        raise HTTPException(403, "Account not set up")
     return _profile(profile)
 
 

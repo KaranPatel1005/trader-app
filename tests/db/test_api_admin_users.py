@@ -260,6 +260,32 @@ async def test_revoke_deletes_unaccepted_user(api, conn, boss, admin, fake):
     assert (await invite(api, boss, "rev@x.test")).status_code == 201
 
 
+async def test_revoke_closes_the_deleted_users_websockets(api, conn, boss, fake, hub):
+    inv = (await invite(api, boss, "ws@x.test")).json()["invite"]
+    closed = []
+
+    async def send(message):
+        return None
+
+    async def close(code, reason):
+        closed.append((code, reason))
+
+    hub.connect(inv["user_id"], send).close = close
+    assert (await api.delete(f"/admin/invites/{inv['id']}", headers=boss)).status_code == 200
+    assert closed == [(4403, "Account removed")]
+
+
+async def test_cannot_revoke_an_invite_for_yourself(api, conn, boss, admin, fake):
+    inv = (await invite(api, boss, "me-too@x.test")).json()["invite"]
+    await conn.execute("update invites set user_id = %s where id = %s", [admin, inv["id"]])
+    fake.calls.clear()
+    r = await api.delete(f"/admin/invites/{inv['id']}", headers=boss)
+    assert (r.status_code, r.json()) == (409, {"detail": "You cannot change your own account here"})
+    assert fake.calls == []
+    assert await one(conn, "select revoked from invites where id = %s", inv["id"]) is False
+    assert await store.get_profile(conn, admin) is not None
+
+
 async def test_revoke_keeps_an_accepted_user(api, conn, boss, fake, clock):
     inv = (await invite(api, boss, "kept@x.test")).json()["invite"]
     await store.set_disclaimer(conn, inv["user_id"], clock.now())

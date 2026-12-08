@@ -11,6 +11,7 @@ from backend.db import store
 from backend.db.database import ConnectionDatabase
 from backend.db.store import PgProfiles
 from backend.settings import Settings
+from tests.backend.api_stubs import user
 from tests.db.helpers import make_user, one
 
 
@@ -120,6 +121,9 @@ async def test_other_users_order_404(api, conn, learner):
     _, other = await signed_in(api, conn, "other@x.test")
     r = await api.delete(f"/orders/{oid}", headers=other)
     assert (r.status_code, r.json()) == (404, {"detail": "Order not found"})
+    r = await api.patch(f"/orders/{oid}", json={"qty": 2}, headers=other)
+    assert (r.status_code, r.json()) == (404, {"detail": "Order not found"})
+    assert await one(conn, "select qty from orders where id = %s", oid) == 1
 
 
 async def test_health_and_market(api, conn, learner):
@@ -130,3 +134,23 @@ async def test_health_and_market(api, conn, learner):
     market = (await api.get("/market", headers={"Authorization": f"Bearer {learner}"})).json()
     tcs = next(u for u in market["universe"] if u["symbol"] == "TCS")
     assert market["open"] is True and tcs["ltp"] == 3900.0
+
+
+class GhostProfiles:
+    """Answers a signed-in, enabled user that has no profiles row (removed mid-request)."""
+
+    async def get(self, user_id: str):
+        return user(user_id)
+
+
+async def test_disclaimer_for_a_vanished_profile_is_403(conn, svc, hub):
+    verifier = TokenIsUserId()
+    verifier.users.add("00000000-0000-0000-0000-00000000dead")
+    db = ConnectionDatabase(conn)
+    app = create_app(AppDeps(settings=Settings(_env_file=None), service=svc, verifier=verifier,
+                             profiles=GhostProfiles(), db=db, hub=hub))
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app),
+                                  base_url="http://t") as client:
+        r = await client.post("/me/disclaimer", headers={
+            "Authorization": "Bearer 00000000-0000-0000-0000-00000000dead"})
+    assert (r.status_code, r.json()) == (403, {"detail": "Account not set up"})

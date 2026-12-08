@@ -1,7 +1,8 @@
 """WS /ws: live prices for watched symbols and the user's own events (Decision 5).
 
 The Origin must be the web app's. The first message must be {"type":"auth","token":...} within
-settings.ws_auth_timeout; then {"type":"ready"} is sent and the socket joins the hub. The only
+settings.ws_auth_timeout; then {"type":"ready"} is sent and the socket joins the hub (the
+profile is re-checked once joined, closing 4403 if it was disabled meanwhile). The only
 message after that is {"type":"watch","symbols":[...]}. The socket closes at the token's exp.
 """
 import asyncio
@@ -158,6 +159,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
     sub = hub.connect(user.id, sock.send)
     sub.close = sock.close
+    # An admin may have disabled or removed the account after the check above but before the
+    # socket joined the hub (so hub.disconnect_user missed it): check again now it is joined.
+    again = await app.state.profiles.get(user.id)
+    if again is None or again.disabled:
+        await sock.close(4403, "Account not set up" if again is None else "Account disabled")
+        hub.disconnect(sub)
+        return
     delay = max(0.0, (exp - dt.datetime.now(dt.UTC)).total_seconds())
     try:
         async with anyio.create_task_group() as tg:
