@@ -148,8 +148,11 @@ def create_app(deps: AppDeps) -> FastAPI:
         service = deps.service
         db_ok = await _db_ok(deps.db)
         catching_up = service.catching_up
-        return {"status": "ok" if db_ok and not catching_up else "degraded", "db": db_ok,
-                "catching_up": catching_up, "feed": service.feed_status(),
+        delayed = service.delayed(service.clock.now())
+        # Public through the tunnel: no login internals or request counts (Decision 5).
+        return {"status": "ok" if db_ok and not catching_up and not delayed else "degraded",
+                "db": db_ok, "catching_up": catching_up, "delayed": delayed,
+                "provider": service.provider_name,
                 "calendar_warning": calendar_warning(service)}
 
     app.include_router(me.router)

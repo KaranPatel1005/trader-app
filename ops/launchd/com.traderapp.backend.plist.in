@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Rendered by ops/install_services.py. No settings or secrets here: they stay in .env and the Keychain. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.traderapp.backend</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$UV</string>
+		<string>run</string>
+		<string>--frozen</string>
+		<string>python</string>
+		<string>-m</string>
+		<string>backend.main</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>$REPO</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ExitTimeOut</key>
+	<integer>20</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+		<key>PYTHONUNBUFFERED</key>
+		<string>1</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>$LOG_DIR/launchd-backend.log</string>
+	<key>StandardErrorPath</key>
+	<string>$LOG_DIR/launchd-backend.log</string>
+</dict>
+</plist>

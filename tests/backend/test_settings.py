@@ -38,3 +38,30 @@ def test_require_treats_empty_and_blank_as_missing(monkeypatch):
     with pytest.raises(RuntimeError, match="DATABASE_URL, SUPABASE_URL, SUPABASE_SECRET_KEY"):
         s.require("database_url", "supabase_url", "supabase_secret_key")
     Settings(_env_file=None, database_url="postgresql://x@h/db").require("database_url")
+
+
+def test_groww_feed_refuses_dev_clock():
+    with pytest.raises(ValidationError, match="DEV_CLOCK_START"):
+        Settings(_env_file=None, feed="groww", dev_clock_start="2026-12-08T10:00:00+05:30")
+
+
+def test_groww_feed_defaults():
+    s = Settings(_env_file=None)
+    assert s.feed == "fake" and s.groww_tick_seconds == 1.0
+    assert s.tunnel_metrics_url == "http://127.0.0.1:20241"
+    assert str(s.log_dir).endswith("Library/Logs/TraderApp")
+    assert Settings(_env_file=None, feed="groww").feed == "groww"
+
+
+def test_log_dir_expands_home_and_must_be_absolute(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOG_DIR", "~/x")
+    assert Settings(_env_file=None).log_dir == tmp_path / "x"
+    monkeypatch.setenv("LOG_DIR", str(tmp_path / "abs"))
+    assert Settings(_env_file=None).log_dir == tmp_path / "abs"
+    for bad in ("", "relative/logs", "."):
+        monkeypatch.setenv("LOG_DIR", bad)
+        with pytest.raises(ValidationError, match="LOG_DIR"):
+            Settings(_env_file=None)
+    monkeypatch.delenv("LOG_DIR")
+    assert Settings(_env_file=None).log_dir.is_absolute()

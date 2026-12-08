@@ -70,6 +70,8 @@ class StubService:
         self.fail: Exception | None = None
         self.reject: str | None = None
         self.calls: list[tuple] = []
+        self.provider_name = "fake"
+        self.delayed_flag = False
 
     def _check(self) -> None:
         if self.fail is not None:
@@ -134,12 +136,17 @@ class StubService:
             universe.append({"symbol": symbol, "ltp": None if price is None else price[0],
                              "at": None if price is None else price[1].isoformat(),
                              "stale": False})
-        return {"open": True, "next_open": None, "universe": universe}
+        return {"open": True, "next_open": None, "universe": universe,
+                "delayed": self.delayed_flag}
+
+    def delayed(self, now: dt.datetime) -> bool:
+        return self.delayed_flag
 
     def feed_status(self) -> dict:
-        return {"enabled": True, "provider": "fake", "last_tick_at": None,
+        return {"enabled": True, "provider": self.provider_name, "last_tick_at": None,
                 "ticks_last_minute": 0, "requests_last_minute": 0,
-                "request_limit_per_minute": None, "stale_symbols": []}
+                "request_limit_per_minute": None, "stale_symbols": [],
+                "delayed": self.delayed_flag, "login": None, "live": None}
 
 
 def make_app(verifier, service=None, users=None, hub=None, db=None, **settings):

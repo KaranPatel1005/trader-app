@@ -24,3 +24,15 @@ class MarketDataProvider(Protocol):
     async def get_quote(self, symbol: str) -> Quote: ...
 
     async def get_intraday_candles(self, symbol: str, day: date, interval_minutes: int = 1) -> list[Bar]: ...
+
+
+class ProviderUnavailable(Exception):
+    """The price provider cannot answer now. The message is a type name or a fixed text, never a secret."""
+
+
+class NotLoggedIn(ProviderUnavailable):
+    """No valid Groww access token (not logged in yet, expired at 06:00, or the feed is switched off)."""
+
+
+class TokenRejected(ProviderUnavailable):
+    """Groww refused the access token (authentication or authorisation). The session drops its client."""
