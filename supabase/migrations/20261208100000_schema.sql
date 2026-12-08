@@ -17,7 +17,7 @@ create table public.invites (
   id uuid primary key default gen_random_uuid(),
   email text not null,
   name text not null,
-  role text not null default 'learner',
+  role text not null default 'learner' check (role in ('super_admin', 'learner')),
   user_id uuid references auth.users (id) on delete set null,
   created_by uuid references auth.users (id) on delete set null,
   created_at timestamptz not null default now(),
@@ -129,7 +129,7 @@ create table public.lesson_progress (
   user_id uuid not null references auth.users (id) on delete cascade,
   lesson_slug text check (lesson_slug ~ '^[a-z0-9-]{1,80}$'),
   status text not null check (status in ('not_started', 'in_progress', 'done')),
-  quiz_score numeric(5,2),
+  quiz_score numeric(5,2) check (quiz_score between 0 and 100),
   updated_at timestamptz not null default now(),
   primary key (user_id, lesson_slug)
 );

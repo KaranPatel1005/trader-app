@@ -20,16 +20,23 @@ alter table public.outages enable row level security;
 alter table public.exchange_state enable row level security;
 alter table public.backend_endpoint enable row level security;
 
-revoke all on all tables in schema public from anon;
-revoke insert, update, delete, truncate on all tables in schema public from authenticated;
+-- Start from nothing, then grant back only what learners need.
+revoke all on all tables in schema public from anon, authenticated;
+grant select on public.profiles, public.wallets, public.orders, public.fills, public.positions,
+  public.holdings, public.trades, public.lesson_progress, public.stock_days, public.settings,
+  public.lesson_status, public.backend_endpoint to authenticated;
 grant insert, update on public.lesson_progress to authenticated;
-revoke select on public.invites, public.corporate_actions, public.audit_log, public.outages,
-  public.exchange_state from authenticated;
+revoke all on all sequences in schema public from anon, authenticated;
 
--- Tables created by later migrations start locked the same way.
-alter default privileges in schema public revoke all on tables from anon;
-alter default privileges in schema public revoke insert, update, delete, truncate on tables
-  from authenticated;
+-- Objects created later by the role running the migrations start locked. (Default privileges
+-- belong to that role; on Supabase it is postgres, which owns these tables.)
+alter default privileges in schema public revoke all on tables from anon, authenticated;
+alter default privileges in schema public revoke all on sequences from anon, authenticated;
+alter default privileges in schema public revoke all on functions from anon, authenticated;
+revoke execute on all functions in schema public from public, anon, authenticated;
+-- PUBLIC's execute on new functions is a global default, which a per-schema default cannot
+-- take away, so this one is not limited to schema public.
+alter default privileges revoke execute on functions from public;
 
 create policy profiles_select_own on public.profiles
   for select to authenticated using (id = (select auth.uid()));

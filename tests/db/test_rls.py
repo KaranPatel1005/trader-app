@@ -5,7 +5,7 @@ import uuid
 import psycopg
 import pytest
 
-from tests.db.conftest import as_role, make_user
+from tests.db.helpers import as_role, make_user
 
 USER_TABLES = ("wallets", "orders", "fills", "positions", "holdings", "trades")
 
@@ -246,3 +246,44 @@ async def test_deleting_auth_user_cascades(conn):
     for t in USER_TABLES:  # b's rows untouched
         cur = await conn.execute(f"select count(*) from {t} where user_id = %s", [b])
         assert (await cur.fetchone())[0] == 1, t
+
+
+@pytest.mark.parametrize("statement", [
+    "insert into wallets (id, user_id, start_amount, cash, blocked_cash)"
+    " values (gen_random_uuid(), %(a)s, 1, 1, 0)",
+    "update wallets set cash = 0",
+    "delete from wallets",
+    "insert into lesson_progress (user_id, lesson_slug, status) values (%(a)s, 'x', 'done')",
+    "update lesson_progress set status = 'done'",
+    "delete from lesson_progress",
+])
+async def test_anon_cannot_write(conn, statement):
+    a = await make_user(conn, "a@x.test")
+    async with as_role(conn, "anon"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            async with conn.transaction():
+                await conn.execute(statement, {"a": a})
+
+
+@pytest.mark.parametrize(("score", "ok"), [(None, True), (0, True), (100, True), (-0.01, False),
+                                           (100.01, False)])
+async def test_quiz_score_between_0_and_100(conn, score, ok):
+    a = await make_user(conn, "a@x.test")
+    insert = ("insert into lesson_progress (user_id, lesson_slug, status, quiz_score)"
+              " values (%s, 'candles', 'done', %s)")
+    if ok:
+        await conn.execute(insert, [a, score])
+    else:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            async with conn.transaction():
+                await conn.execute(insert, [a, score])
+
+
+async def test_invite_role_checked(conn):
+    insert = ("insert into invites (email, name, role, expires_at)"
+              " values (%s, 'N', %s, now() + interval '7 days')")
+    await conn.execute(insert, ["l@x.test", "learner"])
+    await conn.execute(insert, ["s@x.test", "super_admin"])
+    with pytest.raises(psycopg.errors.CheckViolation):
+        async with conn.transaction():
+            await conn.execute(insert, ["o@x.test", "owner"])

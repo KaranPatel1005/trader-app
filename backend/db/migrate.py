@@ -25,8 +25,9 @@ create table if not exists private.schema_migrations (
 
 async def apply_migrations(conn: psycopg.AsyncConnection,
                            directory: Path = MIGRATIONS_DIR) -> list[str]:
-    """Run each not-yet-applied file inside `conn.transaction()` (a savepoint when the caller
-    already has a transaction open) and return the versions applied. Holds a session-level
+    """Refuse to run if any applied file is missing or changed. Otherwise run each
+    not-yet-applied file inside `conn.transaction()` (a savepoint when the caller already has a
+    transaction open) and return the versions applied. Holds a session-level
     advisory lock for the whole run, so two runners never interleave."""
     await conn.execute("select pg_advisory_lock(%s)", [LOCK_KEY])
     try:
@@ -34,20 +35,24 @@ async def apply_migrations(conn: psycopg.AsyncConnection,
             await conn.execute(_BOOTSTRAP)
         cur = await conn.execute("select version, sha256 from private.schema_migrations")
         applied = dict(await cur.fetchall())
+        files = sorted(Path(directory).glob("*.sql"), key=lambda p: p.name)
+        bodies = {p.stem: p.read_bytes() for p in files}
+        digests = {v: hashlib.sha256(b).hexdigest() for v, b in bodies.items()}
+        # Check every applied version before applying anything new.
+        for version, recorded in sorted(applied.items()):
+            if version not in digests:
+                raise RuntimeError(f"Migration {version} was applied but its file is missing")
+            if digests[version] != recorded:
+                raise RuntimeError(f"Migration {version} was changed after it was applied")
         done: list[str] = []
-        for path in sorted(Path(directory).glob("*.sql"), key=lambda p: p.name):
-            version = path.stem
-            body = path.read_bytes()
-            digest = hashlib.sha256(body).hexdigest()
+        for version, body in bodies.items():
             if version in applied:
-                if applied[version] != digest:
-                    raise RuntimeError(f"Migration {version} was changed after it was applied")
                 continue
             async with conn.transaction():
                 await conn.execute(body.decode("utf-8"))
                 await conn.execute(
                     "insert into private.schema_migrations (version, sha256) values (%s, %s)",
-                    [version, digest])
+                    [version, digests[version]])
             done.append(version)
         return done
     finally:
