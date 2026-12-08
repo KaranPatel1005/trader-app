@@ -166,7 +166,19 @@ def _record(cls, schema: dict):
 OPT_STR = _optional(STR)
 OPT_MONEY = _optional(MONEY)
 
-LOT = _record(Lot, {"qty": INT, "price": MONEY, "charges": MONEY, "at": DT})
+_LOT = _record(Lot, {"qty": INT, "price": MONEY, "charges": MONEY, "at": DT,
+                    "buy_fill_id": STR})
+
+
+def _lot_dec(v, where):
+    """A lot saved before buy_fill_id existed loads with buy_fill_id "" (no version bump:
+    the key was added before any state was stored, so it is optional on read)."""
+    if isinstance(v, dict) and "buy_fill_id" not in v:
+        v = {**v, "buy_fill_id": ""}
+    return _LOT[1](v, where)
+
+
+LOT = (_LOT[0], _lot_dec)
 _HELD = {"wallet_id": STR, "user_id": STR, "symbol": STR, "lots": _list(LOT)}
 POSITION = _record(Position, _HELD)
 HOLDING = _record(Holding, _HELD)
