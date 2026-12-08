@@ -116,10 +116,7 @@ class PricesOnlyFeed(_NoCopy):
             GrowwFeed._nats_clients.pop(self.__feed._client_key, None)
             done = asyncio.run_coroutine_threadsafe(self.__feed._nats_client._socket.close(),
                                                     self.__feed._nats_client._loop)
-            try:
-                done.result(timeout=FEED_CLOSE_TIMEOUT)
-            finally:
-                done.cancel()
+            done.result(FEED_CLOSE_TIMEOUT)  # on a timeout the loop is stopped below, abandoning the close
         except Exception as e:
             err = _translated(e)
         try:

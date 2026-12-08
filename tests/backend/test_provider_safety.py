@@ -80,24 +80,46 @@ def test_groww_client_calls_only_allowlisted_sdk_methods():
     assert called <= SDK_CALLS_ALLOWED, called - SDK_CALLS_ALLOWED
 
 
-# PricesOnlyFeed.close() tears the SDK feed down (growwapi 1.5.0 internals). Each use of self.__feed there must sit
-# in exactly one of these whole calls, compared as source text, so each internal is tied to the call that consumes
-# it and nothing else can be wrapped around or passed in. Nowhere else may self.__feed be used other than by
-# calling an allowlisted method.
-CLOSE_FEED_CALLS = {
+# PricesOnlyFeed.close() tears the SDK feed down (growwapi 1.5.0 internals). Each use of self.__feed (and of
+# GrowwFeed._nats_clients) there must sit in one of these whole calls, compared as source text, so each internal is
+# tied to the call that consumes it. Where the call may stand is fixed too, so no SDK object can be kept:
+# - CLOSE_BARE_CALLS only as bare expression statements, their result discarded;
+# - CLOSE_ASSIGNED_CALL only assigned to a plain local name, which is then used only as `<name>.result(<timeout>)`
+#   in a bare statement;
+# - CLOSE_IF_TEST_CALL only as the test of an `if` (optionally negated).
+# Every such statement sits directly in close()'s body or in a try/if/with block inside it.
+CLOSE_BARE_CALLS = {
     "GrowwFeed._nats_clients.pop(self.__feed._client_key, None)",
-    "asyncio.run_coroutine_threadsafe(self.__feed._nats_client._socket.close(), self.__feed._nats_client._loop)",
     "self.__feed._nats_client._loop.call_soon_threadsafe(self.__feed._nats_client._loop.stop)",
     "self.__feed._nats_client.consume_thread.join(FEED_CLOSE_TIMEOUT)",
-    "self.__feed._nats_client.consume_thread.is_alive()",
     "self.__feed._nats_client._loop.close()",
 }
+CLOSE_ASSIGNED_CALL = ("asyncio.run_coroutine_threadsafe(self.__feed._nats_client._socket.close(), "
+                       "self.__feed._nats_client._loop)")
+CLOSE_IF_TEST_CALL = "self.__feed._nats_client.consume_thread.is_alive()"
+CLOSE_FEED_CALLS = CLOSE_BARE_CALLS | {CLOSE_ASSIGNED_CALL, CLOSE_IF_TEST_CALL}
+
+
+def _close_func(node: ast.AST, parent: dict) -> ast.FunctionDef | None:
+    """PricesOnlyFeed.close if node is directly inside it (not in a nested function or class), else None."""
+    func = next((a for a in _ancestors(node, parent)
+                 if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))), None)
+    if (isinstance(func, ast.FunctionDef) and func.name == "close" and isinstance(parent.get(func), ast.ClassDef)
+            and parent[func].name == "PricesOnlyFeed"):
+        return func
+    return None
 
 
 def _in_feed_close(node: ast.AST, parent: dict) -> bool:
-    funcs = [a for a in _ancestors(node, parent) if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    classes = [a for a in _ancestors(node, parent) if isinstance(a, ast.ClassDef)]
-    return bool(funcs) and funcs[0].name == "close" and bool(classes) and classes[0].name == "PricesOnlyFeed"
+    return _close_func(node, parent) is not None
+
+
+def _placed_in_close(stmt: ast.stmt, parent: dict) -> bool:
+    """stmt is directly in close()'s body, or in try/if/with blocks inside it (not in an except handler)."""
+    up = parent.get(stmt)
+    while isinstance(up, (ast.Try, ast.If, ast.With)):
+        up = parent.get(up)
+    return isinstance(up, ast.FunctionDef) and _close_func(stmt, parent) is up
 
 
 def _outermost_call(node: ast.AST, parent: dict) -> ast.Call | None:
@@ -111,12 +133,40 @@ def _outermost_call(node: ast.AST, parent: dict) -> ast.Call | None:
     return found
 
 
+def _check_result_local(name: str, func: ast.FunctionDef, parent: dict) -> None:
+    """The local holding the run_coroutine_threadsafe future: assigned once, used only as name.result(t)."""
+    uses = [n for n in ast.walk(func) if isinstance(n, ast.Name) and n.id == name]
+    assert sum(isinstance(n.ctx, ast.Store) for n in uses) == 1, f"{name} rebound"
+    for n in uses:
+        if isinstance(n.ctx, ast.Store):
+            continue
+        assert isinstance(n.ctx, ast.Load), f"{name} used at line {n.lineno}"
+        attr, call = parent.get(n), parent.get(parent.get(n))
+        assert (isinstance(attr, ast.Attribute) and attr.attr == "result" and isinstance(call, ast.Call)
+                and call.func is attr and len(call.args) + len(call.keywords) == 1
+                and isinstance(parent.get(call), ast.Expr) and _placed_in_close(parent[call], parent)), \
+            f"{name} used other than as {name}.result(timeout) at line {n.lineno}"
+
+
 def _check_close_use(node: ast.Attribute, parent: dict) -> None:
     """node is self.__feed (or GrowwFeed._nats_clients) used other than as a plain allowlisted method call."""
     call = _outermost_call(node, parent)
     text = ast.unparse(call) if call is not None else None
-    assert text in CLOSE_FEED_CALLS and _in_feed_close(node, parent), \
-        f"SDK feed internal used at line {node.lineno}: {text}"
+    func = _close_func(node, parent)
+    assert text in CLOSE_FEED_CALLS and func is not None, f"SDK feed internal used at line {node.lineno}: {text}"
+    up = parent.get(call)
+    if text in CLOSE_BARE_CALLS:
+        ok = isinstance(up, ast.Expr) and _placed_in_close(up, parent)
+    elif text == CLOSE_ASSIGNED_CALL:
+        ok = (isinstance(up, ast.Assign) and up.value is call and len(up.targets) == 1
+              and isinstance(up.targets[0], ast.Name) and _placed_in_close(up, parent))
+        if ok:
+            _check_result_local(up.targets[0].id, func, parent)
+    else:
+        test = up if isinstance(up, ast.UnaryOp) and isinstance(up.op, ast.Not) else call
+        stmt = parent.get(test)
+        ok = isinstance(stmt, ast.If) and stmt.test is test and _placed_in_close(stmt, parent)
+    assert ok, f"SDK feed call placed where its result could be kept, line {node.lineno}: {text}"
 
 
 def _is_sdk_constructor(node: ast.AST) -> bool:
@@ -169,9 +219,17 @@ def test_close_allowlist_rejects_other_feed_internals():
             if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.attr in ("__feed", "_nats_clients"):
                 _check_close_use(n, par)
 
-    for ok in CLOSE_FEED_CALLS:
+    pop = "GrowwFeed._nats_clients.pop(self.__feed._client_key, None)"
+    rc = CLOSE_ASSIGNED_CALL
+    oks = [*CLOSE_BARE_CALLS,
+           f"done = {rc}\ndone.result(FEED_CLOSE_TIMEOUT)",
+           f"done = {rc}\ndone.result(timeout=5)",
+           f"try:\n    {pop}\nexcept Exception:\n    pass",
+           f"if True:\n    {pop}",
+           f"if not {CLOSE_IF_TEST_CALL}:\n    pass",
+           f"if {CLOSE_IF_TEST_CALL}:\n    pass"]
+    for ok in oks:
         check(ok)
-        check(f"done = {ok}")
     for bad in (
         "log.warning(self.__feed._client_key)",                                    # would log the JWT and seed
         "asyncio.run_coroutine_threadsafe(evil(), self.__feed._nats_client._loop)",
@@ -180,10 +238,38 @@ def test_close_allowlist_rejects_other_feed_internals():
         "self.__feed._nats_client._socket.publish()",
         "self.__feed._nats_client._loop.call_soon_threadsafe(evil)",
         "self.__feed._nats_client._loop.call_soon_threadsafe(self.__feed._nats_client._loop.stop, 1)",
-        "GrowwFeed._nats_clients.pop(self.__feed._client_key, None).x()",
-        "f(GrowwFeed._nats_clients.pop(self.__feed._client_key, None))",
+        f"{pop}.x()",
+        f"f({pop})",
         "GrowwFeed._nats_clients.clear()",
         "self.__feed._nats_client.consume_thread.join(99)",
+        # The pop result (the NatsClient, holding the socket JWT and nkey seed) must not escape.
+        f"x = {pop}\nlog.info(x.nkey_seed)",
+        f"y = {pop}.nats_token",
+        f"y = [{pop}][0].nkey_seed",
+        f"self.x = {pop}",
+        f"return {pop}",
+        f"yield {pop}",
+        f"f = lambda: {pop}",
+        f"y = ({pop} for _ in [1])",
+        f"try:\n    pass\nexcept Exception:\n    {pop}",
+        f"def inner():\n    {pop}",
+        f"for _ in []:\n    {pop}",
+        f"x = {pop} or 1",
+        f"assert {pop}",
+        # Other calls may not be kept either.
+        "x = self.__feed._nats_client._loop.close()",
+        f"x = {CLOSE_IF_TEST_CALL}",
+        f"return {CLOSE_IF_TEST_CALL}",
+        # The future: assigned to a plain local only, used only as .result(timeout).
+        rc,
+        f"self.d = {rc}",
+        f"d = {rc}\nlog.info(d)",
+        f"d = {rc}\nd.cancel()",
+        f"d = {rc}\nx = d.result(5)",
+        f"d = {rc}\nd.result()",
+        f"d = {rc}\nd = 1",
+        f"a, b = {rc}, 1",
+        f"y = {rc}.result(5)",
     ):
         with pytest.raises(AssertionError):
             check(bad)
@@ -191,6 +277,21 @@ def test_close_allowlist_rejects_other_feed_internals():
         check("GrowwFeed._nats_clients.pop(self.__feed._client_key, None)", fn="other")
     with pytest.raises(AssertionError):
         check("GrowwFeed._nats_clients.pop(self.__feed._client_key, None)", cls="Other")
+
+
+def test_real_close_passes_the_close_allowlist():
+    tree = ast.parse(GROWW_CLIENT.read_text())
+    par = _parents(tree)
+    close = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "close")
+    seen = set()
+    for n in ast.walk(close):
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.attr in ("__feed", "_nats_clients"):
+            up = par.get(n)
+            if not (n.value.id == "self" and isinstance(par.get(up), ast.Call) and par[up].func is up
+                    and up.attr in SDK_CALLS_ALLOWED):
+                _check_close_use(n, par)
+                seen.add(ast.unparse(_outermost_call(n, par)))
+    assert seen == CLOSE_FEED_CALLS
 
 
 def test_sdk_creds_cleanup_only_in_groww_client():
