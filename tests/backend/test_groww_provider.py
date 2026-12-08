@@ -510,8 +510,8 @@ class FakeNats:
     def __init__(self, fail=None):
         self._socket = FakeSocket(fail)
         self._loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self._loop.run_forever, daemon=True)
-        self.thread.start()
+        self.consume_thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self.consume_thread.start()
 
 
 class FakeRegistry:
@@ -535,13 +535,12 @@ def test_feed_close_releases_registry_socket_and_thread(monkeypatch):
     feed = PricesOnlyFeed(inner)
     feed.close()
     nats = inner._nats_client
-    nats.thread.join(2)
-    assert not nats.thread.is_alive()
+    assert not nats.consume_thread.is_alive()
+    assert nats._loop.is_closed()  # selector and self-pipe released
     assert nats._socket.closed == 1
     assert FakeRegistry._nats_clients == {("other", "x"): "keep"}
     feed.close()  # idempotent
     assert nats._socket.closed == 1
-    nats._loop.close()
 
 
 def test_feed_close_translates_errors_without_context_and_still_stops(monkeypatch):
@@ -551,7 +550,45 @@ def test_feed_close_translates_errors_without_context_and_still_stops(monkeypatc
         feed.close()
     assert str(ei.value) == "RuntimeError"
     _no_chain(ei.value)
-    inner._nats_client.thread.join(2)
-    assert not inner._nats_client.thread.is_alive()
-    inner._nats_client._loop.close()
+    assert not inner._nats_client.consume_thread.is_alive()
+    assert inner._nats_client._loop.is_closed()
     feed.close()  # a second call does nothing
+
+
+def test_make_feed_deletes_sdk_creds_files_on_success_and_failure(monkeypatch, tmp_path):
+    import types
+
+    from backend.market import groww_client
+    monkeypatch.setattr(groww_client, "_sdk_files", types.SimpleNamespace(__file__=str(tmp_path / "files.py")))
+    other = tmp_path / "keep.txt"
+    other.write_text("x")
+
+    def writing_feed(fail=None):
+        def build(api):
+            (tmp_path / "a.creds").write_text("jwt-s3cr3t")
+            (tmp_path / "b.creds").write_text("seed-s3cr3t")
+            if fail:
+                raise fail
+            return FakeGrowwFeed()
+        return build
+
+    monkeypatch.setattr(groww_client, "GrowwFeed", writing_feed())
+    assert isinstance(PricesOnlyClient(FakeSDK()).make_feed(), PricesOnlyFeed)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["keep.txt"]
+
+    monkeypatch.setattr(groww_client, "GrowwFeed", writing_feed(ConnectionError("wss://x?jwt=eyJa.b.c")))
+    with pytest.raises(ProviderUnavailable) as ei:
+        PricesOnlyClient(FakeSDK()).make_feed()
+    assert str(ei.value) == "ConnectionError"
+    _no_chain(ei.value)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["keep.txt"]
+
+    # Nothing to delete (the SDK failed before writing) is fine too.
+    monkeypatch.setattr(groww_client, "GrowwFeed", lambda api: FakeGrowwFeed())
+    PricesOnlyClient(FakeSDK()).make_feed()
+
+
+def test_sdk_creds_dir_is_the_installed_sdk_files_module():
+    from backend.market import groww_client
+    assert groww_client._sdk_files.__name__ == "growwapi.common.files"
+    assert groww_client.SDK_CREDS_FILES == ("a.creds", "b.creds")

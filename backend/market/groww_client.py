@@ -10,8 +10,10 @@ Neither wrapper can be pickled or copied, so the SDK object cannot leave its slo
 import asyncio
 import datetime as dt
 import math
+import os
 
 from growwapi import GrowwAPI, GrowwFeed
+from growwapi.common import files as _sdk_files
 from growwapi.groww.exceptions import (GrowwAPIAuthenticationException, GrowwAPIAuthorisationException,
                                        GrowwAPIException)
 from pydantic import SecretStr
@@ -24,7 +26,26 @@ CANDLE_INTERVAL_MIN_1 = GrowwAPI.CANDLE_INTERVAL_MIN_1
 
 MAX_LTP_SYMBOLS = 50
 CALL_TIMEOUT = 10  # seconds, passed to every SDK data call that takes a timeout (the SDK default is none)
-FEED_CLOSE_TIMEOUT = 5  # seconds to wait for a feed's socket to close
+FEED_CLOSE_TIMEOUT = 5  # seconds to wait for a feed's socket to close, and again for its thread to end
+
+# growwapi 1.5.0 writes the feed's socket JWT and nkey seed in plain text to these files next to
+# growwapi/common/files.py (inside site-packages) on every GrowwFeed construction, and never deletes them.
+SDK_CREDS_FILES = ("a.creds", "b.creds")
+
+
+def _remove_sdk_creds() -> None:
+    """Best-effort delete of the SDK's credential files. Their contents are never read or logged.
+
+    Trade-off: the NATS client re-reads these files if it auto-reconnects, so after this a reconnect fails and
+    the feed goes silent. LiveFeed's backoff rebuild then builds a new feed (which writes fresh files, deleted
+    again here), and the symbols are polled meanwhile. Secrets at rest lose to a slower recovery.
+    """
+    folder = os.path.dirname(os.path.abspath(_sdk_files.__file__))
+    for name in SDK_CREDS_FILES:
+        try:
+            os.remove(os.path.join(folder, name))
+        except OSError:
+            pass
 
 # Error codes that mean the access token is no good. "401"/"403" are what the SDK's own auth exceptions carry;
 # GA005 ("User not authorised to perform this operation") is the documented FAILURE-envelope code, which the
@@ -84,7 +105,8 @@ class PricesOnlyFeed(_NoCopy):
         In growwapi 1.5.0 each GrowwFeed registers its NatsClient in the class-level dict GrowwFeed._nats_clients
         under a per-instance key, and nothing ever removes it. That client's callback keeps the feed alive, and its
         event loop runs forever on a daemon thread with the socket open. So this method removes the entry, closes
-        the NATS connection on the client's own loop (bounded wait), and stops that loop, which ends the thread.
+        the NATS connection on the client's own loop (bounded wait), stops that loop, which ends the thread, and
+        then closes the loop.
         """
         if self.__closed:
             return
@@ -102,6 +124,11 @@ class PricesOnlyFeed(_NoCopy):
             err = _translated(e)
         try:
             self.__feed._nats_client._loop.call_soon_threadsafe(self.__feed._nats_client._loop.stop)
+            # Once the loop's thread has ended, close the loop to release its selector and self-pipe. This is
+            # never called on that thread (join would refuse), and never while the loop still runs.
+            self.__feed._nats_client.consume_thread.join(FEED_CLOSE_TIMEOUT)
+            if not self.__feed._nats_client.consume_thread.is_alive():
+                self.__feed._nats_client._loop.close()
         except Exception as e:
             err = err or _translated(e)
         if err is not None:
@@ -215,8 +242,14 @@ class PricesOnlyClient(_NoCopy):
         raise err
 
     def make_feed(self) -> PricesOnlyFeed:
+        """Builds a feed (network I/O: socket token and connect), then deletes the SDK's plain-text credential
+        files whether the build succeeded or failed."""
         try:
-            return PricesOnlyFeed(GrowwFeed(self.__api))
+            try:
+                feed = GrowwFeed(self.__api)
+            finally:
+                _remove_sdk_creds()
+            return PricesOnlyFeed(feed)
         except Exception as e:
             err = _translated(e)
         raise err
