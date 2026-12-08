@@ -32,3 +32,7 @@ class ProviderUnavailable(Exception):
 
 class NotLoggedIn(ProviderUnavailable):
     """No valid Groww access token (not logged in yet, expired at 06:00, or the feed is switched off)."""
+
+
+class TokenRejected(ProviderUnavailable):
+    """Groww refused the access token (authentication or authorisation). The session drops its client."""

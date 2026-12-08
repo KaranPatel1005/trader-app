@@ -1,15 +1,88 @@
+import ast
 import re
+from pathlib import Path
 
 import pytest
 
 from backend.market.fake import FakeProvider
+from backend.market.groww import GrowwProvider
+from backend.market.groww_client import PricesOnlyClient, PricesOnlyFeed
 from backend.market.provider import MarketDataProvider
 
 FORBIDDEN = re.compile(r"order|place|cancel|modify|trade|position|portfolio|holding|margin|fund|basket|gtt", re.I)
 
 
-@pytest.mark.parametrize("cls", [MarketDataProvider, FakeProvider])
+@pytest.mark.parametrize("cls", [MarketDataProvider, FakeProvider, GrowwProvider])
 def test_provider_exposes_prices_only(cls):
     public = {n for n in dir(cls) if not n.startswith("_")}
     assert public == {"get_ltp", "get_quote", "get_intraday_candles"}
     assert not [n for n in public if FORBIDDEN.search(n)]
+
+
+SDK_STEM = re.compile(r"\b\w*(order|position|holding|margin|portfolio|gtt|oco|smart|profile|fund|ledger)\w*\s*\(", re.I)
+SDK_CALLS_ALLOWED = {"get_ltp", "get_quote", "get_historical_candles",
+                     "get_instrument_by_exchange_and_trading_symbol", "get_access_token",
+                     "subscribe_ltp", "unsubscribe_ltp"}
+
+GROWW_CLIENT = Path("backend/market/groww_client.py")
+SDK_SLOTS = {"__api", "__feed", "_PricesOnlyClient__api", "_PricesOnlyFeed__feed"}
+SDK_CLASSES = {"GrowwAPI", "GrowwFeed"}
+CONSTANT = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def test_market_files_call_no_order_or_portfolio_method():
+    for p in Path("backend/market").glob("*.py"):
+        assert not SDK_STEM.search(p.read_text()), p
+
+
+def _parents(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+    return {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+
+def test_groww_client_calls_only_allowlisted_sdk_methods():
+    """Every use of the stored SDK objects (self.__api, self.__feed) and of GrowwAPI/GrowwFeed is either
+    a call of an allowlisted method, the constructor, a constant read, the slot assignment, or handing
+    self.__api to GrowwFeed(...). Nothing else (no aliasing, no other attribute) is allowed."""
+    tree = ast.parse(GROWW_CLIENT.read_text())
+    parent = _parents(tree)
+    called: set[str] = set()
+    slot_uses = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name):
+            continue
+        up = parent.get(node)
+        if node.value.id == "self" and node.attr in SDK_SLOTS:
+            slot_uses += 1
+            if isinstance(node.ctx, ast.Store):
+                continue
+            if (isinstance(up, ast.Call) and node in up.args and isinstance(up.func, ast.Name)
+                    and up.func.id == "GrowwFeed"):
+                continue
+            assert isinstance(up, ast.Attribute), f"SDK object used bare at line {node.lineno}"
+            call = parent.get(up)
+            assert isinstance(call, ast.Call) and call.func is up, f"SDK attribute not called, line {up.lineno}"
+            called.add(up.attr)
+        elif node.value.id in SDK_CLASSES:
+            if isinstance(up, ast.Call) and up.func is node:
+                called.add(node.attr)
+            else:
+                assert CONSTANT.match(node.attr), f"{node.value.id}.{node.attr} at line {node.lineno}"
+    assert slot_uses > 0 and called, "the AST walk found nothing; the test is not looking at the right code"
+    assert called <= SDK_CALLS_ALLOWED, called - SDK_CALLS_ALLOWED
+
+
+def test_sdk_reachable_only_through_groww_client():
+    for p in Path("backend").rglob("*.py"):
+        if p.name == "groww_client.py":
+            continue
+        text = p.read_text()
+        assert not re.search(r"^\s*(import|from)\s+growwapi", text, re.M), p
+        assert not re.search(r"\bGroww(API|Feed)\b|_PricesOnly(Client|Feed)__", text), p
+
+
+@pytest.mark.parametrize("cls,allowed", [
+    (PricesOnlyClient, {"login", "ltp", "quote", "candles", "exchange_token", "make_feed"}),
+    (PricesOnlyFeed, {"subscribe_ltp", "get_ltp", "unsubscribe_ltp"})])
+def test_wrappers_expose_allowlist_only(cls, allowed):
+    assert {n for n in dir(cls) if not n.startswith("_")} == allowed
+    assert not hasattr(cls, "__getattr__")

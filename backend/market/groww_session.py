@@ -26,7 +26,7 @@ RETRY = timedelta(minutes=5)
 DAILY_ATTEMPT_CAP = 120
 OFF_WINDOW_CAP = 10
 WINDOW_END = time(15, 30)
-LOGIN_TIMEOUT = 45.0  # seconds; GrowwAPI() makes a GET with no timeout, so the attempt is bounded here
+LOGIN_TIMEOUT = 45.0  # seconds; the SDK client constructor makes a GET with no timeout, so the attempt is bounded here
 
 NOT_LOGGED_IN = "Price feed not logged in"
 
