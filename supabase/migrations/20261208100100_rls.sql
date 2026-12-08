@@ -35,7 +35,9 @@ alter default privileges in schema public revoke all on sequences from anon, aut
 alter default privileges in schema public revoke all on functions from anon, authenticated;
 revoke execute on all functions in schema public from public, anon, authenticated;
 -- PUBLIC's execute on new functions is a global default, which a per-schema default cannot
--- take away, so this one is not limited to schema public.
+-- take away, so this one is not limited to schema public. Every function a later migration
+-- creates as postgres therefore starts with no execute for anon, authenticated or public:
+-- that migration must grant execute explicitly (see backend/README.md, Future migrations).
 alter default privileges revoke execute on functions from public;
 
 create policy profiles_select_own on public.profiles

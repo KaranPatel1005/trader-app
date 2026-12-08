@@ -171,8 +171,10 @@ _LOT = _record(Lot, {"qty": INT, "price": MONEY, "charges": MONEY, "at": DT,
 
 
 def _lot_dec(v, where):
-    """A lot saved before buy_fill_id existed loads with buy_fill_id "" (no version bump:
-    the key was added before any state was stored, so it is optional on read)."""
+    """buy_fill_id is optional on read, defaulting to "" (Lot's own default, meaning "no
+    linked buy fill"), so a snapshot written without the key still loads; it is only used to
+    fill trades.buy_fill_id when the lot is sold. A missing key needs no format version
+    bump because the default is safe."""
     if isinstance(v, dict) and "buy_fill_id" not in v:
         v = {**v, "buy_fill_id": ""}
     return _LOT[1](v, where)

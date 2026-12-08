@@ -42,8 +42,11 @@ Applies `supabase/migrations/*.sql` once each, in order, and prints what it appl
 uv run python -m backend.bootstrap_admin --email you@example.com --name "Your Name"
 ```
 
-Prints a one-time sign-in link and its expiry; open it in your browser. If the link lapses, run
-it again with `--again` for a fresh one.
+Prints a one-time sign-in link and the invite's expiry. The **link itself is valid for 24 hours**
+(the Supabase email link expiry above), not for the invite's 7 days, and it lands on
+`{WEB_ORIGIN}/welcome`, which arrives with the web app (Plan 4). So run bootstrap only when you
+are ready to open the link; if it lapses, or you ran it too early, run it again with `--again`
+to re-issue a fresh link for the same pending invite.
 
 ## 5. Run the server
 
@@ -59,10 +62,20 @@ orders until it has; the feed loop retries that every 60 s while the feed is swi
 ### Off-hours practice: `DEV_CLOCK_START`
 
 `DEV_CLOCK_START=2026-12-08T10:00:00+05:30` runs the clock from that IST moment (it must include
-`+05:30`), so the market is open at any hour. Use it **only against a scratch database**, never
-the real one: the exchange saves its state with the moved time, and later starts on the real
-clock would refuse to run (the clock would be before the saved state) and learners would see
-fills from practice hours that never happened.
+`+05:30`), so the market is open at any hour. The saved state then carries practice-clock
+times, so later real starts either refuse (the real clock is before the saved state) or replay a
+false gap; use a scratch database, never the real one. It also turns on the API docs
+(`/docs`, `/redoc`, `/openapi.json`), which are off otherwise.
+
+## Future migrations
+
+The first migrations take every privilege on new objects in `public` away from `anon` and
+`authenticated`, and execute on new functions away from `PUBLIC` everywhere. So a function a
+later migration creates (as `postgres`) starts with **no execute for anon, authenticated or
+public**: grant exactly what it needs in the same migration (for example
+`grant execute on function public.f(uuid) to authenticated;`), and likewise for new tables
+(`grant select ... to authenticated;` plus a row-level security policy). Never edit an applied
+migration file: `backend.db.migrate` checks each file's checksum and refuses a changed one.
 
 ## Running the tests
 
