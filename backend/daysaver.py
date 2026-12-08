@@ -6,6 +6,10 @@ Order: upload first (upsert), then `insert … on conflict do nothing`, so a fai
 is repaired by the next run. At most PER_RUN files a run. Earlier days are backfilled at any time;
 days older than GIVE_UP_AFTER_DAYS are never fetched and get one warning each per process.
 
+Today's pairs go first in each batch and are retried every run. A pair from an earlier day that
+failed or came back empty is skipped until FAILED_RETRY after its last attempt (in-process
+record), so pairs that can never be saved cannot fill PER_RUN and block newer ones.
+
 The RUN_EVERY timer starts at a run that found pending pairs (one that called the provider or
 storage). A run that is switched off, or that found nothing pending, does not start it, so the
 15:45 run is not held back by an empty run a minute earlier.
@@ -32,6 +36,7 @@ SAVE_FROM = time(15, 45)
 RUN_EVERY = timedelta(minutes=5)
 PER_RUN = 20
 GIVE_UP_AFTER_DAYS = 85
+FAILED_RETRY = timedelta(hours=1)
 
 _SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9&-]{0,19}")
 
@@ -61,6 +66,7 @@ class DaySaver:
         self._bucket_ready = False
         self._given_up: set[tuple[str, date]] = set()
         self._today_done: date | None = None  # the day a run last found all of its files saved
+        self._failed_at: dict[tuple[str, date], dt.datetime] = {}  # earlier-day pairs only
 
     def _saving_today(self, now: dt.datetime) -> bool:
         return self._sessions.is_trading_day(now.date()) and now.time() >= SAVE_FROM
@@ -92,6 +98,15 @@ class DaySaver:
             if saving_today:
                 self._today_done = today
             return 0
+        still = set(pending)
+        self._failed_at = {p: t for p, t in self._failed_at.items() if p in still}
+        due = [p for p in pending if p[1] == today] + [
+            p for p in pending
+            if p[1] != today and (p not in self._failed_at
+                                  or now - self._failed_at[p] >= FAILED_RETRY)]
+        batch = due[:PER_RUN]
+        if not batch:
+            return 0
         self._last_run = now
         if not self._bucket_ready:
             try:
@@ -100,17 +115,22 @@ class DaySaver:
                 log.warning("day saver: ensure bucket failed: %s", type(e).__name__)
                 return 0
             self._bucket_ready = True
-        batch = pending[:PER_RUN]
         saved: set[tuple[str, date]] = set()
-        for symbol, day in batch:
+        for pair in batch:
+            symbol, day = pair
             try:
-                if await self._save(symbol, day):
-                    saved.add((symbol, day))
+                ok = await self._save(symbol, day)
             except NotLoggedIn:
                 log.warning("day saver: run ended: NotLoggedIn")
                 break
             except Exception as e:
                 log.warning("day saver: %s %s failed: %s", symbol, day, type(e).__name__)
+                ok = False
+            if ok:
+                saved.add(pair)
+                self._failed_at.pop(pair, None)
+            elif day != today:
+                self._failed_at[pair] = now
         if saving_today and all(p in saved for p in pending if p[1] == today):
             self._today_done = today
         return len(saved)

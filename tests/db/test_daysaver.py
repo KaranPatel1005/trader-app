@@ -353,3 +353,80 @@ async def test_pending_today_only_from_1545_on_trading_days(svc, conn, clock, le
     clock.set(ist(at))
     await s.run_once()
     assert s.pending_today is expected
+
+
+async def copy_fill(conn, symbol: str, at: dt.datetime) -> None:
+    """Another fill like the existing TCS one, under `symbol` at `at`."""
+    await conn.execute(
+        "insert into fills select gen_random_uuid(), order_id, user_id, wallet_id, %s, side,"
+        " product, qty, price, ltp_at_fill, charges, source, %s"
+        " from fills where symbol = 'TCS' limit 1", [symbol, at])
+
+
+class EmptyFor(Candles):
+    """Empty candles for the symbols in `empty_symbols`, real bars for the rest."""
+
+    def __init__(self, empty_symbols):
+        super().__init__()
+        self.empty_symbols = set(empty_symbols)
+
+    async def get_intraday_candles(self, symbol, day, interval_minutes=1):
+        bars = await super().get_intraday_candles(symbol, day, interval_minutes)
+        return [] if symbol in self.empty_symbols else bars
+
+
+async def test_stuck_older_pairs_do_not_block_today(svc, conn, clock, learner):
+    await fill(svc, clock, learner, "c1", "TCS", 3900.0)
+    stuck = [f"OLD{i:02d}" for i in range(PER_RUN + 3)]
+    for symbol in stuck:
+        await copy_fill(conn, symbol, ist("2026-12-04 10:00"))
+    candles = EmptyFor(stuck)
+    s = saver(conn, clock, candles)
+    clock.set(ist("2026-12-08 15:45"))
+    assert await s.run_once() == 1
+    assert candles.calls[0] == ("TCS", DAY, 1)
+    assert [r[0] for r in await rows(conn)] == ["TCS"] and s.pending_today is False
+    assert len(candles.calls) == PER_RUN  # today's pair plus PER_RUN - 1 stuck ones
+
+
+async def test_failed_older_pair_waits_an_hour(svc, conn, clock, learner):
+    order_id = await fill(svc, clock, learner, "c1", "TCS", 3900.0)
+    await move_fill(conn, order_id, ist("2026-12-04 10:00"))
+    candles = Candles(errors={"TCS": ProviderUnavailable("down")})
+    s = saver(conn, clock, candles)
+    clock.set(ist("2026-12-08 09:00"))
+    assert await s.run_once() == 0 and len(candles.calls) == 1
+    clock.advance(FIVE_MIN)
+    assert await s.run_once() == 0 and len(candles.calls) == 1  # skipped
+    clock.set(ist("2026-12-08 09:59"))
+    assert await s.run_once() == 0 and len(candles.calls) == 1
+    candles.errors.clear()
+    clock.set(ist("2026-12-08 10:00"))
+    assert await s.run_once() == 1 and len(candles.calls) == 2
+
+
+async def test_skipped_pairs_free_their_slots(svc, conn, clock, learner):
+    await fill(svc, clock, learner, "c1", "TCS", 3900.0)
+    stuck = [f"A{i:02d}" for i in range(PER_RUN)]
+    later = [f"B{i:02d}" for i in range(3)]
+    for symbol in stuck + later:
+        await copy_fill(conn, symbol, ist("2026-12-04 10:00"))
+    await conn.execute("delete from fills where symbol = 'TCS'")
+    candles = EmptyFor(stuck)
+    s = saver(conn, clock, candles)
+    clock.set(ist("2026-12-08 09:00"))
+    assert await s.run_once() == 0  # the first PER_RUN pairs are all empty
+    clock.advance(FIVE_MIN)
+    assert await s.run_once() == 3
+    assert [c[0] for c in candles.calls[PER_RUN:]] == later
+
+
+async def test_today_pair_retries_every_run(svc, conn, clock, learner):
+    await fill(svc, clock, learner, "c1", "TCS", 3900.0)
+    candles = Candles(empty=True)
+    s = saver(conn, clock, candles)
+    clock.set(ist("2026-12-08 15:45"))
+    assert await s.run_once() == 0
+    clock.advance(FIVE_MIN)
+    candles.empty = False
+    assert await s.run_once() == 1 and len(candles.calls) == 2
