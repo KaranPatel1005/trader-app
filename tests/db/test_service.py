@@ -15,7 +15,7 @@ from backend.service import ExchangeService, Refused, SaveFailed
 from backend.settings_store import WalletLimits
 from engine.core import Bar
 from tests.db.helpers import (
-    arm_db_failure, failing_db, limit_buy, make_user, one, set_candles, set_fail,
+    ScriptedProvider, arm_db_failure, failing_db, limit_buy, make_user, one, set_candles, set_fail,
 )
 from tests.helpers import ist
 
@@ -570,3 +570,49 @@ async def test_remove_user_cancels_open_order_rows(svc, conn, clock, admin, lear
                      order["id"]) == clock.now()
     assert await one(conn, "select count(*) from orders where user_id=%s and status='OPEN'",
                      learner) == 0
+
+
+class GatedProvider(ScriptedProvider):
+    """Each candles call waits for its own gate, opened by the test (in call order)."""
+
+    def __init__(self, base: ScriptedProvider):
+        super().__init__(base._ltp, base._candles)
+        self.gates: list[asyncio.Event] = []
+        self.waiting: list[asyncio.Event] = []
+
+    async def get_intraday_candles(self, symbol, day, interval_minutes=1):
+        gate, waiting = asyncio.Event(), asyncio.Event()
+        self.gates.append(gate)
+        self.waiting.append(waiting)
+        waiting.set()
+        await gate.wait()
+        return await super().get_intraday_candles(symbol, day, interval_minutes)
+
+
+async def test_concurrent_retries_never_skip_minutes(svc, conn, clock, provider, hub, learner):
+    order, _ = await svc.place(learner, limit_buy("c1", "TCS", 10, 3850.0))
+    set_candles(provider, "TCS", DAY, [Bar(ist("2026-12-08 10:32"), 3860, 3860, 3840, 3850, 0)])
+    clock.set(secs("2026-12-08 10:30", 20))
+    gated = GatedProvider(provider)
+    again = await restart(conn, clock, gated, hub)
+    clock.set(secs("2026-12-08 10:31", 5))
+    first = asyncio.create_task(again.retry_catch_up())  # gap end 10:31
+    await asyncio.wait_for(_waiting(gated, 0), 5)
+    clock.set(secs("2026-12-08 10:33", 5))
+    second = asyncio.create_task(again.retry_catch_up())  # moves live_from to 10:33
+    await asyncio.wait_for(_waiting(gated, 1), 5)
+    assert again.live_from == ist("2026-12-08 10:33")
+    gated.gates[0].set()
+    assert await first is False  # its gap ended before live_from: it must not finish catch-up
+    assert again.catching_up
+    gated.gates[1].set()
+    assert await second is True
+    assert not again.catching_up
+    assert await one(conn, "select filled_at from fills where order_id=%s",
+                     order["id"]) == ist("2026-12-08 10:32")
+
+
+async def _waiting(gated: GatedProvider, i: int) -> None:
+    while len(gated.waiting) <= i:
+        await asyncio.sleep(0)
+    await gated.waiting[i].wait()

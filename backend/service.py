@@ -260,6 +260,8 @@ class ExchangeService:
         Each attempt first moves live_from forward to the latest minute boundary at least 5 s
         old: ticks were refused while catching up, so the candles must cover that time too
         (after a long provider failure, the whole outage). Ticks before live_from stay ignored.
+        An attempt whose gap end a concurrent retry has since moved returns False without
+        applying anything, so no minute is ever skipped.
         """
         if not self._catching_up:
             return True
@@ -285,6 +287,8 @@ class ExchangeService:
         async with self._lock:
             if not self._catching_up:
                 return True
+            if gap_end != self._live_from:
+                return False  # a later retry moved live_from: its candles cover more minutes
             changes = self._engine(lambda: self._ex.catch_up_many(bars, gap_start, gap_end))
             after: list[Write] = []
             if self._overlaps_session(gap_start, gap_end):
