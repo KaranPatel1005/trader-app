@@ -6,8 +6,11 @@ stamps every tick with its own clock; a source never passes on the feed's time.
 - `PollAll` (the fake feed) polls the whole universe on every call in batches of 50, counting each batch.
 - `GrowwPrices` applies the live feed's fresh prices first, then batch-LTP polls the universe symbols the live
   feed did not deliver and that are due: hot symbols (open orders and positions) every 3 s, the rest every 30 s
-  (spec §7, Decision 4). A poll failure is raised after the live part was applied, so nothing is lost and the
-  loop logs it. A symbol counts as polled only after a successful poll, so a failed one is retried next step.
+  (spec §7, Decision 4). Polls go in batches of 50, each applied as soon as it arrives. A failed batch does
+  not stop the others; the first failure is raised at the end, after the live part and every successful
+  batch were applied, so nothing is lost and the loop logs it. A failed batch counts as polled (just not
+  applied), so it is retried at its normal interval, never every step: a persistent error must not burn the
+  shared rate budget or drop the token by rapid repeats.
 """
 import datetime as dt
 from collections.abc import Awaitable, Callable
@@ -63,8 +66,8 @@ class PollAll:
 class GrowwPrices:
     def __init__(self, live: LiveSnapshot | None, provider: MarketDataProvider) -> None:
         self._live = live
-        self._provider = provider  # GrowwProvider: batches of 50 and the shared limiter inside get_ltp
-        self._polled: dict[str, dt.datetime] = {}  # symbol -> last successful poll
+        self._provider = provider  # GrowwProvider: the shared limiter inside get_ltp
+        self._polled: dict[str, dt.datetime] = {}  # symbol -> last poll attempt (success or failure)
         self._stopped = False
 
     def __repr__(self) -> str:
@@ -81,16 +84,24 @@ class GrowwPrices:
             if symbol in wanted:
                 await apply(symbol, ltp)
         due = [s for s in universe if s not in live and self._due(s, now, hot)]
-        if not due:
-            return
-        got = await self._provider.get_ltp(due)  # a failure propagates; the live part is already applied
-        for symbol in due:
-            self._polled[symbol] = now
         for symbol in list(self._polled):
             if symbol not in wanted:
                 del self._polled[symbol]
-        for symbol, ltp in got.items():
-            await apply(symbol, ltp)
+        problem: Exception | None = None
+        for i in range(0, len(due), BATCH):
+            batch = due[i:i + BATCH]
+            for symbol in batch:  # attempted: not due again before its interval, even if it fails
+                self._polled[symbol] = now
+            try:
+                got = await self._provider.get_ltp(batch)
+            except Exception as e:
+                if problem is None:
+                    problem = e
+                continue
+            for symbol, ltp in got.items():
+                await apply(symbol, ltp)
+        if problem is not None:
+            raise problem
 
     async def maintain(self, now: dt.datetime, market_open: bool, enabled: bool) -> None:
         if enabled:

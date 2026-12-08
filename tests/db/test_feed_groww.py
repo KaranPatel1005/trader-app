@@ -199,7 +199,10 @@ async def test_feedloop_publishes_delayed(svc, clock, provider, hub, caplog):
     assert any("delayed" in r.getMessage() for r in caplog.records)
     set_fail(provider, False)
     clock.advance(1)
-    await feed.run_once()
+    await feed.run_once()  # the failed (cold) symbols back off: no poll, still delayed
+    assert feed_events(inbox) == [{"type": "feed", "delayed": True}]
+    clock.advance(29)
+    await feed.run_once()  # 30 s after the failed attempt they are polled again
     assert feed_events(inbox)[-1] == {"type": "feed", "delayed": False}
 
 

@@ -41,14 +41,16 @@ class FakeLive:
 
 
 class RecordingProvider:
-    def __init__(self, prices: dict[str, float] | None = None, fail: Exception | None = None):
+    def __init__(self, prices: dict[str, float] | None = None, fail: Exception | None = None,
+                 fail_on: set[str] = frozenset()):
         self.prices = prices or {}
         self.fail = fail
+        self.fail_on = set(fail_on)  # a call containing any of these raises `fail`
         self.calls: list[list[str]] = []
 
     async def get_ltp(self, symbols: list[str]) -> dict[str, float]:
         self.calls.append(list(symbols))
-        if self.fail is not None:
+        if self.fail is not None and (not self.fail_on or self.fail_on & set(symbols)):
             raise self.fail
         return {s: self.prices.get(s, 100.0) for s in symbols}
 
@@ -138,11 +140,49 @@ async def test_poll_failure_keeps_live_prices():
     with pytest.raises(ProviderUnavailable):
         await src.prices(clock.now(), ["A", "B"], set(), apply)
     assert applied == [("A", 10.0)]
-    # a failed poll does not count as polled: B is retried on the next step
-    clock.advance(1)
+    # a failed poll is retried at its normal interval (cold: 30 s), not on the next step
     prov.fail = None
+    clock.advance(1)
     await src.prices(clock.now(), ["A", "B"], set(), apply)
-    assert prov.calls[-1] == ["B"]
+    assert prov.calls == [["B"]]
+    clock.advance(29)
+    await src.prices(clock.now(), ["A", "B"], set(), apply)
+    assert prov.calls == [["B"], ["B"]] and ("B", 100.0) in applied
+
+
+async def test_failed_batch_does_not_lose_the_others():
+    clock = ManualClock(T0)
+    universe = [f"S{i:03d}" for i in range(150)]
+    prov = RecordingProvider(fail=ProviderUnavailable("GrowwAPIException"), fail_on={"S075"})
+    src = GrowwPrices(None, prov)
+    applied, apply = recorder()
+    with pytest.raises(ProviderUnavailable):
+        await src.prices(clock.now(), universe, set(), apply)
+    assert prov.calls == [universe[0:50], universe[50:100], universe[100:150]]
+    assert sorted(s for s, _ in applied) == universe[0:50] + universe[100:150]
+    clock.advance(1)
+    await src.prices(clock.now(), universe, set(), apply)  # all three batches were marked
+    assert len(prov.calls) == 3
+
+
+async def test_failed_symbols_back_off_to_their_interval():
+    clock = ManualClock(T0)
+    prov = RecordingProvider(fail=ProviderUnavailable("GrowwAPIException"))
+    src = GrowwPrices(None, prov)
+    _, apply = recorder()
+    polled_at: dict[str, list[int]] = {"H": [], "C": []}
+    for t in range(31):
+        before = len(prov.calls)
+        try:
+            await src.prices(clock.now(), ["H", "C"], {"H"}, apply)
+        except ProviderUnavailable:
+            pass
+        for call in prov.calls[before:]:
+            for s in call:
+                polled_at[s].append(t)
+        clock.advance(1)
+    assert polled_at["H"] == list(range(0, 31, 3))  # hot: every 3 s even while failing
+    assert polled_at["C"] == [0, 30]  # cold: every 30 s
 
 
 async def test_maintain_and_switch_off():
