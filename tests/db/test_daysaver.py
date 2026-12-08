@@ -430,3 +430,29 @@ async def test_today_pair_retries_every_run(svc, conn, clock, learner):
     clock.advance(FIVE_MIN)
     candles.empty = False
     assert await s.run_once() == 1 and len(candles.calls) == 2
+
+
+async def test_today_done_when_only_backed_off_older_pairs_remain(svc, conn, clock, learner):
+    await fill(svc, clock, learner, "c1", "TCS", 3900.0)
+    await copy_fill(conn, "OLD", ist("2026-12-04 10:00"))
+    candles = EmptyFor(["OLD"])
+    s = saver(conn, clock, candles)
+    clock.set(ist("2026-12-08 15:40"))
+    assert await s.run_once() == 0  # OLD comes back empty: backed off for an hour
+    await store.insert_stock_day(conn, "TCS", DAY, "stock-days/2026/12/08/TCS.json.gz", 375,
+                                 clock.now())  # today's pair already saved (say, by an earlier process)
+    clock.set(ist("2026-12-08 15:45"))
+    assert await s.run_once() == 0 and len(candles.calls) == 1  # OLD skipped
+    assert s.pending_today is False
+
+
+async def test_new_fill_for_today_after_done_run_is_pending_again(svc, conn, clock, learner):
+    await fill(svc, clock, learner, "c1", "TCS", 3900.0)
+    candles = EmptyFor(["LATE"])
+    s = saver(conn, clock, candles)
+    clock.set(ist("2026-12-08 15:45"))
+    assert await s.run_once() == 1 and s.pending_today is False
+    await copy_fill(conn, "LATE", ist("2026-12-08 10:00"))  # e.g. a catch_up fill for today
+    clock.advance(FIVE_MIN)
+    assert await s.run_once() == 0
+    assert s.pending_today is True

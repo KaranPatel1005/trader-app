@@ -65,7 +65,8 @@ class DaySaver:
         self._last_run: dt.datetime | None = None
         self._bucket_ready = False
         self._given_up: set[tuple[str, date]] = set()
-        self._today_done: date | None = None  # the day a run last found all of its files saved
+        # The day the last run after 15:45 found none of that day's pairs pending (or saved them).
+        self._today_done: date | None = None
         self._failed_at: dict[tuple[str, date], dt.datetime] = {}  # earlier-day pairs only
 
     def _saving_today(self, now: dt.datetime) -> bool:
@@ -94,9 +95,9 @@ class DaySaver:
             pending = await store.pending_stock_days(conn, since, until)
             old = await store.pending_stock_days(conn, date.min, since - timedelta(days=1))
         self._warn_given_up(old)
+        if saving_today:  # set both ways from pending itself, before any early return
+            self._today_done = None if any(d == today for _, d in pending) else today
         if not pending:
-            if saving_today:
-                self._today_done = today
             return 0
         still = set(pending)
         self._failed_at = {p: t for p, t in self._failed_at.items() if p in still}
