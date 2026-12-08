@@ -19,8 +19,10 @@ def test_mis_cutoff():
     assert not C.mis_entries_allowed(ist("2026-12-08 15:00"))
 
 def test_unknown_year_is_not_trading():
-    assert not C.calendar_loaded(dt.date(2027, 1, 4))
-    assert not C.is_open(ist("2027-01-04 10:00"))
+    c = SessionClock({"2026-12-25": "Christmas"})  # fixed: independent of the shipped file
+    assert c.calendar_loaded(dt.date(2026, 12, 8))
+    assert not c.calendar_loaded(dt.date(2027, 1, 4))
+    assert not c.is_open(ist("2027-01-04 10:00"))
 
 def test_naive_datetime_rejected():
     with pytest.raises(ValueError):

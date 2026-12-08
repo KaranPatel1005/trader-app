@@ -10,11 +10,14 @@ from backend.clock import ManualClock
 from backend.events import Hub
 from backend.service import Refused
 from backend.settings import Settings
-from engine.calendar import SessionClock, load_holidays
+from engine.calendar import SessionClock
 from tests.helpers import ist
 
 WEB_ORIGIN = "https://learn.example.test"
 T0 = ist("2026-12-08 10:00")
+# A fixed 2026-only calendar: the tests must not depend on the shipped holidays file, which
+# gains 2027 when NSE publishes it.
+HOLIDAYS_2026 = {"2026-01-26": "Republic Day", "2026-12-25": "Christmas"}
 
 
 def user(uid: str, disabled: bool = False) -> User:
@@ -58,7 +61,7 @@ class StubService:
 
     def __init__(self, universe=("TCS", "INFY", "HAL")):
         self.clock = ManualClock(T0)
-        self.session = SessionClock(load_holidays())
+        self.session = SessionClock(dict(HOLIDAYS_2026))
         self.catching_up = False
         self.universe = list(universe)
         self.prices: dict[str, tuple[float, dt.datetime]] = {"TCS": (3900.0, T0),

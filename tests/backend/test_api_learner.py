@@ -5,8 +5,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.service import Refused, SaveFailed
-from engine.calendar import SessionClock, load_holidays
-from tests.backend.api_stubs import WEB_ORIGIN, StubDb, StubService, make_app, user
+from engine.calendar import SessionClock
+from tests.backend.api_stubs import HOLIDAYS_2026, WEB_ORIGIN, StubDb, StubService, make_app, user
 
 LIMIT = {"client_order_id": "c-1", "symbol": "TCS", "side": "BUY", "product": "MIS",
          "type": "LIMIT", "qty": 1, "limit_price": 3800.0}
@@ -188,5 +188,5 @@ def test_calendar_warning_only_from_december(client, service):
     service.clock.set(service.clock.now().replace(month=12, day=1, hour=0, minute=0))
     assert client.get("/health").json()["calendar_warning"] == (
         "Trading calendar for 2027 is not loaded")
-    service.session = SessionClock({**load_holidays(), "2027-01-26": "Republic Day"})
+    service.session = SessionClock({**HOLIDAYS_2026, "2027-01-26": "Republic Day"})
     assert client.get("/health").json()["calendar_warning"] is None

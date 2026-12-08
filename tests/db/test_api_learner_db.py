@@ -2,6 +2,7 @@
 import datetime as dt
 
 import httpx2
+import pytest
 import pytest_asyncio
 
 from backend.api.app import AppDeps, create_app
@@ -11,6 +12,13 @@ from backend.db.database import ConnectionDatabase
 from backend.db.store import PgProfiles
 from backend.settings import Settings
 from tests.db.helpers import make_user, one
+
+
+@pytest.fixture
+def holidays() -> dict[str, str]:
+    """A fixed 2026-only calendar for svc, so /health's calendar_warning does not depend on the
+    shipped holidays file (which gains 2027 when NSE publishes it)."""
+    return {"2026-01-26": "Republic Day", "2026-12-25": "Christmas"}
 
 
 class TokenIsUserId:

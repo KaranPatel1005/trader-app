@@ -107,11 +107,19 @@ def provider():
     return ScriptedProvider(ltp=START_PRICES)
 
 
+@pytest.fixture
+def holidays() -> dict[str, str] | None:
+    """The svc fixture's trading calendar: None reads the shipped holidays file. A test module
+    that asserts on which years are loaded overrides this with a fixed dict."""
+    return None
+
+
 @pytest_asyncio.fixture
-async def svc(conn, clock, provider, hub):
+async def svc(conn, clock, provider, hub, holidays):
     """A started service on an empty database, which has ticked TCS, INFY and HAL at the clock
     time. Its database is failing_db(...): arm_db_failure(svc) makes the next write fail."""
-    service = ExchangeService(failing_db(ConnectionDatabase(conn)), clock, provider, hub)
+    service = ExchangeService(failing_db(ConnectionDatabase(conn)), clock, provider, hub,
+                              holidays=holidays)
     await service.start()
     for symbol, ltp in START_PRICES.items():
         await service.on_tick(symbol, ltp, clock.now())
