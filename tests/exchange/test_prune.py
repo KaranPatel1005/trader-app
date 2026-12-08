@@ -7,7 +7,7 @@ import pytest
 from backend.exchange.exchange import Exchange
 from backend.exchange.models import PriceTick, Status
 from backend.exchange.serialize import state_from_dict, state_to_dict
-from tests.exchange.conftest import ist
+from tests.helpers import ist
 
 D1, D2, D3 = dt.date(2026, 12, 8), dt.date(2026, 12, 9), dt.date(2026, 12, 10)
 

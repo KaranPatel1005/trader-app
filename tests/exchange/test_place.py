@@ -7,7 +7,7 @@ import pytest
 from backend.exchange.charges import INTRADAY, leg_charges
 from backend.exchange.exchange import Exchange
 from backend.exchange.models import OrderRequest, OrderType, PriceTick, Product, Side, Status
-from tests.exchange.conftest import ist
+from tests.helpers import ist
 
 
 @pytest.fixture

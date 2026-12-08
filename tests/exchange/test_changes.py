@@ -7,7 +7,7 @@ from backend.exchange.exchange import Exchange
 from backend.exchange.models import (
     Changes, Lot, OrderRequest, OrderType, Position, PriceTick, Product, Side, Status, Wallet,
 )
-from tests.exchange.conftest import ist
+from tests.helpers import ist
 
 
 def _order(ex_order_id, user="u1"):

@@ -1,14 +1,7 @@
-import datetime as dt
 import pytest
 
 from engine.calendar import SessionClock, load_holidays
-from engine.core import IST
 from backend.exchange.models import ExchangeConfig, OrderRequest, OrderType, Product, Side
-
-
-def ist(s: str) -> dt.datetime:
-    """'2026-12-08 10:00' -> IST-aware datetime."""
-    return dt.datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=IST)
 
 
 @pytest.fixture
