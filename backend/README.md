@@ -230,6 +230,22 @@ The manual smoke test for the first trading day:
   `live.connected = true`, and `requests_last_minute` stays under 250.
 - After 15:50, a `stock_days` row exists for each traded symbol.
 
+## Removing a user (what is kept)
+
+`DELETE /admin/users/{id}` takes the user out of the practice exchange, disables their profile,
+cancels their open orders, and then deletes their Supabase account. Deleting the account also
+deletes their profile, wallets, orders, fills, positions, holdings, trades and lesson progress.
+
+**Owner decision (kept on purpose):** the deleted user's **email and name stay** in two places,
+as a record of who was invited and what the admins did:
+
+- `invites`: the invite row keeps `email` and `name`; only its `user_id` becomes empty.
+- `audit_log`: `invite.create` rows keep the email and name in `details`, and every row that
+  targets the user keeps their id in `target`. Rows they performed as an admin lose only `actor`.
+
+Nothing scrubs these on removal. To erase a person completely (for example on their request),
+delete their `invites` rows and the matching `audit_log` rows by hand in the Supabase SQL editor.
+
 ## Future migrations
 
 The first migrations take every privilege on new objects in `public` away from `anon` and
