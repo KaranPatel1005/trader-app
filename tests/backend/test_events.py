@@ -157,3 +157,69 @@ async def test_disconnect_and_disconnect_user():
     hub.disconnect(sb)
     await hub.publish_user_events({"u1": [{"type": "x"}], "u2": [{"type": "x"}]})
     assert a.msgs == [] and b.msgs == []
+
+
+async def test_hanging_send_is_dropped_and_closed_while_others_receive(monkeypatch):
+    import asyncio
+    import time
+
+    import backend.events as events
+    monkeypatch.setattr(events, "SEND_TIMEOUT_S", 0.05)
+    hub, good = Hub(), Inbox()
+
+    async def hang(msg):
+        await asyncio.sleep(10)
+
+    closed = []
+
+    async def close(code, reason):
+        closed.append(code)
+
+    slow = hub.connect("u1", hang)
+    slow.close = close
+    hub.connect("u2", good.send)
+    t = time.monotonic()
+    await hub.publish_user_events({"u1": [{"type": "a"}], "u2": [{"type": "a"}]})
+    assert time.monotonic() - t < 1
+    assert good.msgs == [{"type": "a"}]
+    assert closed == [1011]
+    await hub.publish_user_events({"u1": [{"type": "b"}]})
+    assert closed == [1011]  # already dropped, not touched again
+
+
+async def test_failed_send_closes_the_subscription():
+    hub, bad = Hub(), Inbox(fail=True)
+    closed = []
+
+    async def close(code, reason):
+        closed.append((code, reason))
+
+    sub = hub.connect("u1", bad.send)
+    sub.close = close
+    await hub.publish_user_events({"u1": [{"type": "a"}]})
+    assert len(closed) == 1
+
+
+async def test_concurrent_publishes_never_overlap_and_keep_order():
+    import asyncio
+    hub = Hub()
+    active, overlap, got = 0, False, []
+
+    async def send(msg):
+        nonlocal active, overlap
+        active += 1
+        overlap = overlap or active > 1
+        await asyncio.sleep(0.005)
+        got.append(msg)
+        active -= 1
+
+    sub = hub.connect("u1", send)
+    hub.watch(sub, ["TCS"])
+    at = ist("2026-12-08 10:00")
+    await asyncio.gather(
+        hub.publish_user_events({"u1": [{"type": "e", "n": i} for i in range(3)]}),
+        asyncio.gather(*(hub.publish_price("TCS", float(i), at) for i in range(3))),
+    )
+    assert not overlap and len(got) == 6
+    assert [m["n"] for m in got if m["type"] == "e"] == [0, 1, 2]
+    assert [m["ltp"] for m in got if m["type"] == "price"] == [0.0, 1.0, 2.0]

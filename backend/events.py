@@ -4,6 +4,7 @@
 next engine call mutates). `Hub` holds the live subscriptions; a failing send drops that
 subscription and never raises.
 """
+import asyncio
 import dataclasses
 import logging
 from collections.abc import Awaitable, Callable
@@ -16,6 +17,9 @@ from backend.exchange.catchup import NOTE
 log = logging.getLogger(__name__)
 
 Send = Callable[[dict], Awaitable[None]]
+
+# A send (or close) slower than this counts as failed and the subscription is dropped.
+SEND_TIMEOUT_S = 2.0
 
 
 def _plain(value):
@@ -78,6 +82,7 @@ class Subscription:
         self.user_id = user_id
         self.send = send
         self.symbols: set[str] = set()
+        self.lock = asyncio.Lock()  # serialises sends on this socket
 
         async def _noop(code: int, reason: str) -> None:
             return None
@@ -101,30 +106,49 @@ class Hub:
         """Replace the symbols this subscription watches."""
         sub.symbols = set(symbols)
 
-    async def _deliver(self, sub: Subscription, message: dict) -> None:
+    async def _drop(self, sub: Subscription) -> None:
+        """Forget a subscription whose send failed or timed out and close it best-effort."""
+        self._subs.discard(sub)
         try:
-            await sub.send(message)
+            await asyncio.wait_for(sub.close(1011, "send failed"), SEND_TIMEOUT_S)
         except Exception:
-            log.warning("dropping a failed WebSocket subscription")
-            self._subs.discard(sub)
+            pass
+
+    async def _deliver(self, sub: Subscription, messages: list[dict]) -> None:
+        """Send messages to one subscription in order, one send at a time. Never raises."""
+        async with sub.lock:
+            for message in messages:
+                if sub not in self._subs:
+                    return
+                try:
+                    await asyncio.wait_for(sub.send(message), SEND_TIMEOUT_S)
+                except Exception:
+                    log.warning("dropping a failed WebSocket subscription")
+                    await self._drop(sub)
+                    return
 
     async def publish_user_events(self, events: dict[str, list[dict]]) -> None:
-        for sub in list(self._subs):
-            for message in events.get(sub.user_id, ()):
-                if sub not in self._subs:
-                    break
-                await self._deliver(sub, message)
+        await asyncio.gather(
+            *(self._deliver(sub, events[sub.user_id])
+              for sub in list(self._subs) if events.get(sub.user_id)),
+            return_exceptions=True)
 
     async def publish_price(self, symbol: str, ltp: float, at: datetime) -> None:
         message = {"type": "price", "symbol": symbol, "ltp": ltp, "at": at.isoformat()}
-        for sub in list(self._subs):
-            if symbol in sub.symbols:
-                await self._deliver(sub, message)
+        await asyncio.gather(
+            *(self._deliver(sub, [message])
+              for sub in list(self._subs) if symbol in sub.symbols),
+            return_exceptions=True)
 
     async def disconnect_user(self, user_id: str, code: int, reason: str) -> None:
-        for sub in [s for s in self._subs if s.user_id == user_id]:
+        subs = [s for s in self._subs if s.user_id == user_id]
+        for sub in subs:
             self._subs.discard(sub)
+
+        async def close(sub: Subscription) -> None:
             try:
-                await sub.close(code, reason)
+                await asyncio.wait_for(sub.close(code, reason), SEND_TIMEOUT_S)
             except Exception:
                 log.warning("closing a WebSocket subscription failed")
+
+        await asyncio.gather(*(close(s) for s in subs), return_exceptions=True)
