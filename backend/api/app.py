@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from backend.api import admin_users, me, orders, ws
+from backend.api import admin_ops, admin_users, me, orders, ws
 from backend.auth.deps import ProfileSource
 from backend.auth.supabase_admin import AdminError, SupabaseAdmin
 from backend.auth.tokens import TokenVerifier
@@ -103,4 +103,5 @@ def create_app(deps: AppDeps) -> FastAPI:
     app.include_router(orders.router)
     app.include_router(ws.router)
     app.include_router(admin_users.router)
+    app.include_router(admin_ops.router)
     return app

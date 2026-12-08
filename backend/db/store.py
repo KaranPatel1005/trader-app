@@ -352,6 +352,43 @@ async def record_outage(conn: AsyncConnection, started_at: dt.datetime, ended_at
         [started_at, ended_at, list(symbols), caught_up_at, problems])
 
 
+# --- admin: lessons, audit and outages ----------------------------------------------------------
+
+async def lesson_statuses(conn: AsyncConnection) -> list[dict]:
+    """Every slug in lesson_status or lesson_progress with its status ('draft' when it has no
+    lesson_status row) and how many learners are done with it, by slug."""
+    return await _all(
+        conn,
+        "select s.lesson_slug, coalesce(ls.status, 'draft') as status,"
+        " (select count(*) from lesson_progress p where p.lesson_slug = s.lesson_slug"
+        "  and p.status = 'done') as done_count"
+        " from (select lesson_slug from lesson_status"
+        "       union select lesson_slug from lesson_progress) s"
+        " left join lesson_status ls on ls.lesson_slug = s.lesson_slug"
+        " order by s.lesson_slug", [])
+
+
+async def set_lesson_status(conn: AsyncConnection, slug: str, status: str, actor: str | None,
+                            at: dt.datetime) -> dict:
+    return await _one(
+        conn,
+        "insert into lesson_status (lesson_slug, status, changed_by, changed_at)"
+        " values (%s, %s, %s, %s) on conflict (lesson_slug) do update set"
+        " status = excluded.status, changed_by = excluded.changed_by,"
+        " changed_at = excluded.changed_at returning *",
+        [slug, status, actor, at])
+
+
+async def audit_rows(conn: AsyncConnection, limit: int) -> list[dict]:
+    return await _all(conn, "select * from audit_log order by at desc, id desc limit %s",
+                      [limit])
+
+
+async def outages(conn: AsyncConnection, limit: int) -> list[dict]:
+    return await _all(conn, "select * from outages order by started_at desc, id desc limit %s",
+                      [limit])
+
+
 async def set_endpoint(conn: AsyncConnection, url: str, at: dt.datetime) -> None:
     await conn.execute(
         "insert into backend_endpoint (id, url, updated_at) values (1, %s, %s)"
