@@ -13,8 +13,11 @@ import jwt
 
 _ALLOWED_ALGS = frozenset({"ES256", "RS256"})
 _AUDIENCE = "authenticated"
-_CACHE_SECONDS = 300.0
-_REFETCH_SECONDS = 60.0
+_CACHE_SECONDS = 300.0  # a key set this old is refreshed on next use
+_MAX_AGE_SECONDS = 6 * 3600.0  # kept through failed refreshes, but never trusted past this
+_REFETCH_SECONDS = 60.0  # at most one fetch a minute while keys are loaded
+_EMPTY_RETRY_SECONDS = 10.0  # while no keys are loaded at all, retry sooner
+_LEEWAY_SECONDS = 10  # clock skew allowed on exp/iat/nbf
 _FETCH_TIMEOUT = 5.0
 
 _now = time.monotonic  # module-level so tests can move the clock
@@ -70,6 +73,7 @@ class TokenVerifier:
             algorithms=[jwk.algorithm_name],
             audience=_AUDIENCE,
             issuer=self._issuer,
+            leeway=_LEEWAY_SECONDS,
             options={"require": ["exp", "sub", "aud", "iss"]},
         )
         if payload.get("role") != "authenticated":
@@ -89,9 +93,10 @@ class TokenVerifier:
     def _key_for(self, kid: str) -> jwt.PyJWK | None:
         with self._lock:
             now = _now()
-            if self._keys is not None and now - self._loaded_at >= _CACHE_SECONDS:
-                self._keys = None  # expired: never trust a stale set
-            if self._keys is None and self._may_fetch(now):
+            if self._keys is not None and now - self._loaded_at >= _MAX_AGE_SECONDS:
+                self._keys = None  # too old: never trust it, even if refreshes keep failing
+            due = self._keys is None or now - self._loaded_at >= _CACHE_SECONDS
+            if due and self._may_fetch(now):
                 self._refresh(now)
             key = self._find(kid)
             if key is None and self._may_fetch(now):
@@ -100,14 +105,15 @@ class TokenVerifier:
             return key
 
     def _may_fetch(self, now: float) -> bool:
-        return self._last_fetch is None or now - self._last_fetch >= _REFETCH_SECONDS
+        wait = _REFETCH_SECONDS if self._keys is not None else _EMPTY_RETRY_SECONDS
+        return self._last_fetch is None or now - self._last_fetch >= wait
 
     def _refresh(self, now: float) -> None:
         self._last_fetch = now  # counts failed attempts too, so an outage is not hammered
         try:
             keys = jwt.PyJWKSet.from_dict(self._fetch())
         except Exception:
-            return  # keep what we have; an unknown kid is then rejected
+            return  # keep the last good set (up to _MAX_AGE_SECONDS); replace only on success
         self._keys, self._loaded_at = keys, now
 
     def _find(self, kid: str) -> jwt.PyJWK | None:

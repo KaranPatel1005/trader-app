@@ -68,7 +68,7 @@ def test_unknown_kid_refetches_at_most_once_a_minute(verifier, fetch_counter, to
     for _ in range(20):
         with pytest.raises(InvalidToken):
             verifier.verify(token_with_kid("unknown"))
-    assert fetch_counter.calls <= 2   # initial load + one refetch
+    assert fetch_counter.calls == 1   # the initial load; the refetch waits 60 s
 
 
 def test_rotated_key_picked_up_after_a_minute(monkeypatch, ec_key, good_claims):
@@ -157,3 +157,73 @@ def test_default_fetch_uses_supabase_jwks_url(monkeypatch):
     monkeypatch.setattr(tokens.httpx2, "get", fake_get)
     TokenVerifier(SUPABASE_URL)._fetch_jwks()
     assert seen == {"url": f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json", "timeout": 5.0}
+
+
+class FlakyFetch(FetchCounter):
+    """A FetchCounter that raises OSError while `down` is set (the call is still counted)."""
+
+    def __init__(self, jwks: dict, down: bool = False):
+        super().__init__(jwks)
+        self.down = down
+
+    def __call__(self) -> dict:
+        self.calls += 1
+        if self.down:
+            raise OSError("network down")
+        return self.jwks
+
+
+def test_failed_refresh_keeps_last_good_keys(monkeypatch, ec_key, make_token):
+    now = [1000.0]
+    monkeypatch.setattr(tokens, "_now", lambda: now[0])
+    fetch = FlakyFetch({"keys": [public_jwk(ec_key, KID)]})
+    v = TokenVerifier(SUPABASE_URL, fetch_jwks=fetch)
+    assert v.verify(make_token("u")).sub == "u"
+    fetch.down = True
+    now[0] += 301                              # the set is due for a refresh, which fails
+    assert v.verify(make_token("u")).sub == "u"
+    assert fetch.calls == 2
+    now[0] += 30
+    assert v.verify(make_token("u")).sub == "u"
+    assert fetch.calls == 2                    # with keys loaded, retries wait 60 s
+    now[0] += 31
+    assert v.verify(make_token("u")).sub == "u"
+    assert fetch.calls == 3
+
+
+def test_keys_dropped_after_six_hours_without_a_refresh(monkeypatch, ec_key, make_token):
+    now = [1000.0]
+    monkeypatch.setattr(tokens, "_now", lambda: now[0])
+    fetch = FlakyFetch({"keys": [public_jwk(ec_key, KID)]})
+    v = TokenVerifier(SUPABASE_URL, fetch_jwks=fetch)
+    v.verify(make_token("u"))
+    fetch.down = True
+    now[0] += 6 * 3600 - 1
+    assert v.verify(make_token("u")).sub == "u"
+    now[0] += 1
+    with pytest.raises(InvalidToken):
+        v.verify(make_token("u"))
+
+
+def test_first_fetch_failure_retried_after_ten_seconds(monkeypatch, ec_key, make_token):
+    now = [1000.0]
+    monkeypatch.setattr(tokens, "_now", lambda: now[0])
+    fetch = FlakyFetch({"keys": [public_jwk(ec_key, KID)]}, down=True)
+    v = TokenVerifier(SUPABASE_URL, fetch_jwks=fetch)
+    with pytest.raises(InvalidToken):
+        v.verify(make_token("u"))
+    fetch.down = False
+    now[0] += 9
+    with pytest.raises(InvalidToken):
+        v.verify(make_token("u"))
+    assert fetch.calls == 1
+    now[0] += 1
+    assert v.verify(make_token("u")).sub == "u"
+    assert fetch.calls == 2
+
+
+def test_small_clock_skew_tolerated(verifier, make_token):
+    future_iat = int(dt.datetime.now(dt.UTC).timestamp()) + 5
+    assert verifier.verify(make_token("u", iat=future_iat)).sub == "u"
+    with pytest.raises(InvalidToken):
+        verifier.verify(make_token("u", exp=-30))  # 10 s of leeway, no more
