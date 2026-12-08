@@ -38,3 +38,16 @@ def test_require_treats_empty_and_blank_as_missing(monkeypatch):
     with pytest.raises(RuntimeError, match="DATABASE_URL, SUPABASE_URL, SUPABASE_SECRET_KEY"):
         s.require("database_url", "supabase_url", "supabase_secret_key")
     Settings(_env_file=None, database_url="postgresql://x@h/db").require("database_url")
+
+
+def test_groww_feed_refuses_dev_clock():
+    with pytest.raises(ValidationError, match="DEV_CLOCK_START"):
+        Settings(_env_file=None, feed="groww", dev_clock_start="2026-12-08T10:00:00+05:30")
+
+
+def test_groww_feed_defaults():
+    s = Settings(_env_file=None)
+    assert s.feed == "fake" and s.groww_tick_seconds == 1.0
+    assert s.tunnel_metrics_url == "http://127.0.0.1:20241"
+    assert str(s.log_dir).endswith("Library/Logs/TraderApp")
+    assert Settings(_env_file=None, feed="groww").feed == "groww"
