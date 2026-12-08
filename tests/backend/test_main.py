@@ -80,3 +80,99 @@ async def test_shutdown_refused_save_is_logged_not_raised(caplog):
         await save_on_shutdown(service)
     assert [r.getMessage() for r in caplog.records if r.name == "backend.main"] == [
         "shutdown save skipped: Refused"]
+
+
+# ---- Plan 3 Task 7: wiring, endpoint, main() ---------------------------------------------------
+
+import asyncio  # noqa: E402
+
+import httpx2  # noqa: E402
+
+from backend import main as main_mod  # noqa: E402
+from backend.jobs import DailyJobs  # noqa: E402
+from backend.market import groww_client  # noqa: E402
+from backend.market.groww import GrowwProvider  # noqa: E402
+from backend.market.sources import GrowwPrices  # noqa: E402
+
+
+def _base(**kw) -> Settings:
+    return Settings(_env_file=None, database_url="postgresql://x@127.0.0.1:1/x",
+                    supabase_url="http://127.0.0.1:1", supabase_secret_key="not-a-real-key", **kw)
+
+
+def _no_network(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("network or SDK touched at build time")
+
+    async def refuse_async(*a, **k):
+        raise AssertionError("network touched at build time")
+
+    monkeypatch.setattr(httpx2.AsyncClient, "send", refuse_async)
+    monkeypatch.setattr(groww_client, "GrowwAPI", refuse)
+    monkeypatch.setattr(groww_client, "GrowwFeed", refuse)
+
+
+def test_build_app_groww_wires_prices_only_provider(monkeypatch):
+    _no_network(monkeypatch)
+    app = build_app(_base(feed="groww"))
+    service = app.state.service
+    assert service.provider_name == "groww"
+    assert isinstance(service._provider, GrowwProvider)
+    assert isinstance(app.state.feed_loop._source, GrowwPrices)
+    assert app.state.feed_loop._tick_seconds == 1.0
+    limiter = service._request_counter.__self__
+    assert (limiter._per_second, limiter._per_minute, service._request_limit) == (8, 250, 250)
+    jobs = app.state.jobs
+    assert isinstance(jobs, DailyJobs)
+    assert jobs._groww is not None and jobs._saver is not None
+    assert jobs._groww.status()["attempts_today"] == 0
+    assert "not-a-real-key" not in repr(app.state.storage)
+
+
+def test_build_app_fake_has_jobs_without_groww(monkeypatch):
+    _no_network(monkeypatch)
+    app = build_app(_base())
+    assert app.state.service.provider_name == "fake"
+    assert app.state.jobs._groww is None and app.state.jobs._saver is None
+    assert app.state.storage is None
+    assert app.state.jobs._tunnel_reader is not None  # no PUBLIC_URL, no DEV_CLOCK_START: watch the tunnel
+
+
+def test_no_endpoint_with_dev_clock(monkeypatch):
+    calls = []
+
+    async def write(url):
+        calls.append(("write", url))
+
+    async def read(*a, **k):
+        calls.append(("read",))
+        return "https://abc.trycloudflare.com"
+
+    monkeypatch.setattr(main_mod, "read_quicktunnel", read)
+    s = _base(dev_clock_start="2026-12-08T10:00:00+05:30", public_url="https://x.example")
+    app = build_app(s)
+    assert app.state.jobs._tunnel_reader is None and app.state.jobs._endpoint_writer is None
+    asyncio.run(main_mod.publish_endpoint(s, write))
+    assert calls == []
+    # PUBLIC_URL without a dev clock: written once at startup, and no watcher.
+    s2 = _base(public_url="https://x.example")
+    app2 = build_app(s2)
+    asyncio.run(main_mod.publish_endpoint(s2, write))
+    assert calls == [("write", "https://x.example")]
+    assert app2.state.jobs._tunnel_reader is None
+
+
+def test_main_runs_uvicorn_without_its_log_config(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(main_mod, "setup_logging", lambda s: seen.setdefault("logging", s))
+    monkeypatch.setattr(main_mod, "build_app", lambda s: seen.setdefault("app", ("app", s)))
+
+    def run(app, **kw):
+        seen["run"] = (app, kw)
+
+    monkeypatch.setattr(main_mod.uvicorn, "run", run)
+    monkeypatch.setattr(main_mod, "Settings", lambda: _base())
+    main_mod.main()
+    app, kw = seen["run"]
+    assert app == seen["app"] and app[1] is seen["logging"]
+    assert kw == {"host": "127.0.0.1", "port": 8000, "log_config": None}

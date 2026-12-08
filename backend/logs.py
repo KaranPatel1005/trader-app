@@ -16,6 +16,25 @@ _QUIET = ("growwapi", "nats", "urllib3", "httpx2", "httpcore")
 _FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
+_SDK_LOGGERS = ("growwapi", "nats")
+
+
+class SdkTextFilter(logging.Filter):
+    """The SDK's socket error handlers log error text (URLs, tokens) at ERROR, past the WARNING level set
+    for them. Their records keep only the logger name and the exception type name."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name.startswith(_SDK_LOGGERS):
+            exc_type = record.exc_info[0] if record.exc_info else None
+            kind = exc_type.__name__ if exc_type is not None else "error"
+            record.msg = f"{record.name}: {kind}"
+            record.args = None
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
+        return True
+
+
 class RedactingFormatter(logging.Formatter):
     """Redacts the fully formatted text, traceback included."""
 
@@ -36,12 +55,15 @@ def setup_logging(settings) -> None:
         log_dir / "backend.log", when="midnight", backupCount=14, encoding="utf-8"
     )
     file_handler.setFormatter(formatter)
+    sdk_filter = SdkTextFilter()
+    file_handler.addFilter(sdk_filter)
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.addHandler(file_handler)
     if sys.stderr.isatty():
         console = logging.StreamHandler()
         console.setFormatter(formatter)
+        console.addFilter(sdk_filter)
         root.addHandler(console)
     for name in _QUIET:
         logging.getLogger(name).setLevel(logging.WARNING)

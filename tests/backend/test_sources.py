@@ -9,8 +9,8 @@ from backend.clock import ManualClock
 from backend.market.provider import ProviderUnavailable
 from backend.market.sources import COLD_EVERY, HOT_EVERY, GrowwPrices, PollAll
 from tests.backend.api_stubs import StubService, make_app
-from tests.backend.test_groww_provider import FakeSDK
-from tests.backend.test_groww_provider import provider as groww_provider
+from tests.backend.groww_fakes import FakeSDK
+from tests.backend.groww_fakes import provider as groww_provider
 from tests.helpers import ist
 
 T0 = ist("2026-12-08 10:00")

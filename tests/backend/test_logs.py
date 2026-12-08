@@ -117,3 +117,21 @@ def test_rotate_plain_copies_truncates_and_keeps_7(tmp_path):
     copies = sorted(q.name for q in tmp_path.glob("x.log.*"))
     assert len(copies) == 7 and copies[0] == "x.log.2026-12-03"
     assert p.read_text() == ""
+
+
+def test_sdk_error_records_reach_the_file_without_their_text(tmp_path, restore_logging):
+    f = _setup(tmp_path)
+    try:
+        raise ConnectionError("wss://socket.groww.in/?jwt=tok-s3cr3t")
+    except ConnectionError:
+        logging.getLogger("growwapi.groww.feed").exception("socket error %s", "nkey-seed-s3cr3t")
+    logging.getLogger("nats.aio.client").error("connect to nats://u:pw-s3cr3t@host failed")
+    logging.getLogger("growwapi_extra").error("plain %s", "tok-s3cr3t")
+    logging.getLogger("backend.other").warning("kept text visible")
+    _flush()
+    text = f.read_text()
+    assert "s3cr3t" not in text and "socket.groww.in" not in text and "nats://" not in text
+    assert "growwapi.groww.feed: ConnectionError" in text
+    assert "nats.aio.client: error" in text
+    assert "growwapi_extra: error" in text
+    assert "kept text visible" in text
