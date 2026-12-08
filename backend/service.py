@@ -191,6 +191,11 @@ class ExchangeService:
                     await store.save(conn, rows, snap, now)
                 for write in after:
                     await write(conn)
+        except asyncio.CancelledError:
+            # A cancelled save (shutdown) must not leave the engine ahead of the database.
+            log.warning("save cancelled, reloaded the last save")
+            self._reload()
+            raise
         except Exception as e:
             log.warning("save failed, reloaded the last save: %s", type(e).__name__)
             self._reload()

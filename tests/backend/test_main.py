@@ -199,14 +199,46 @@ def test_live_start_wanted_only_when_on_open_and_not_catching_up():
     assert main_mod.live_start_wanted(_svc(False, False), True, now) is False  # market closed
 
 
-async def test_stop_tasks_cancels_a_step_that_blocks():
+class _Recorder:
+    def __init__(self):
+        self.seen: list[str] = []
+        self.catching_up = False
+
+    async def save_if_dirty(self):
+        self.seen.append("save")
+
+    async def close(self):
+        self.seen.append("feed.close")
+
+    def awake_close(self):
+        self.seen.append("awake.close")
+
+
+async def test_shutdown_cancels_others_but_waits_for_the_feed():
+    r = _Recorder()
     stop = asyncio.Event()
-    finished = asyncio.create_task(stop.wait())
+    feed_task = asyncio.create_task(stop.wait())
     blocked = asyncio.create_task(asyncio.Event().wait())
+    awake = types.SimpleNamespace(close=r.awake_close)
     t0 = _time.monotonic()
-    await main_mod.stop_tasks(stop, [finished, None, blocked], timeout=0.05)
+    ok = await main_mod.shutdown(stop, feed_task, [None, blocked], r, r, awake, wait=0.05, feed_wait=1.0)
     assert _time.monotonic() - t0 < 1.0
-    assert finished.done() and not finished.cancelled() and blocked.cancelled()
+    assert ok is True and blocked.cancelled() and feed_task.done() and not feed_task.cancelled()
+    assert r.seen == ["save", "feed.close", "awake.close"]
+
+
+async def test_shutdown_skips_the_save_when_the_feed_step_does_not_finish(caplog):
+    r = _Recorder()
+    stop = asyncio.Event()
+    gate = asyncio.Event()
+    feed_task = asyncio.create_task(gate.wait())  # a feed step stuck in its save
+    awake = types.SimpleNamespace(close=r.awake_close)
+    ok = await main_mod.shutdown(stop, feed_task, [], r, r, awake, wait=0.05, feed_wait=0.05)
+    assert ok is False and not feed_task.done() and not feed_task.cancelled()
+    assert r.seen == ["feed.close", "awake.close"]
+    assert "shutdown save skipped" in caplog.text
+    gate.set()
+    await feed_task
 
 
 def test_shutdown_completes_when_a_jobs_step_blocks(monkeypatch):

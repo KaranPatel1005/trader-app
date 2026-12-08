@@ -53,7 +53,8 @@ log = logging.getLogger(__name__)
 HOST, PORT = "127.0.0.1", 8000
 GROWW_PER_SECOND, GROWW_PER_MINUTE = 8, 250
 PLAIN_LOGS = ("launchd-backend.log", "tunnel.log")
-SHUTDOWN_WAIT = 2.0  # seconds the loops get to finish their step before they are cancelled
+SHUTDOWN_WAIT = 2.0  # seconds the starter and DailyJobs get to finish their step before they are cancelled
+FEED_SHUTDOWN_WAIT = 10.0  # seconds the feed loop gets to finish its step; it is never cancelled
 
 
 async def save_on_shutdown(service) -> None:
@@ -83,17 +84,47 @@ def live_start_wanted(service, feed_enabled: bool, now) -> bool:
     return feed_enabled and not service.catching_up and service.session.is_open(now)
 
 
-async def stop_tasks(stop: asyncio.Event, tasks, timeout: float = SHUTDOWN_WAIT) -> None:
-    """Signal the loops to stop, give them `timeout` to finish their step, then cancel what is left, so a
-    long step (a login, a day-saver run) cannot hold shutdown past launchd's exit timeout."""
+async def shutdown(stop: asyncio.Event, feed_task, others, service, feed, awake,
+                   wait: float | None = None, feed_wait: float | None = None) -> bool:
+    """Stop the loops, then save and close. Returns whether the shutdown save ran.
+
+    The other tasks (the live-feed starter, DailyJobs: login, day saver, keep-awake, tunnel, log
+    rotation) touch no engine state; they get `wait` seconds to finish their step and are then
+    cancelled. The feed loop is never cancelled: a step can be in the middle of an engine change and
+    its save. It stops at a step boundary once `stop` is set, and gets `feed_wait` seconds. If it is
+    still running then, the shutdown save is skipped, so the last committed snapshot and rows stay
+    consistent. The live feed, keep-awake and (in the caller) the clients are closed either way.
+    Task 8's launchd plist sets ExitTimeOut above SHUTDOWN_WAIT and FEED_SHUTDOWN_WAIT to cover these waits.
+    """
+    wait = SHUTDOWN_WAIT if wait is None else wait
+    feed_wait = FEED_SHUTDOWN_WAIT if feed_wait is None else feed_wait
+    loop = asyncio.get_running_loop()
+    feed_deadline = loop.time() + feed_wait
     stop.set()
-    tasks = [t for t in tasks if t is not None]
-    if not tasks:
-        return
-    _, pending = await asyncio.wait(tasks, timeout=timeout)
-    for task in pending:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    others = [t for t in others if t is not None]
+    if others:
+        _, pending = await asyncio.wait(others, timeout=wait)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*others, return_exceptions=True)
+    feed_done = True
+    if feed_task is not None:
+        done, _ = await asyncio.wait({feed_task}, timeout=max(0.0, feed_deadline - loop.time()))
+        feed_done = bool(done)
+        if feed_done:
+            await asyncio.gather(feed_task, return_exceptions=True)
+        else:
+            log.warning("shutdown: feed loop still in a step; shutdown save skipped")
+    try:
+        if feed_done:
+            await save_on_shutdown(service)
+    finally:
+        try:
+            await feed.close()  # stops the live feed
+        except Exception as e:
+            log.warning("shutdown: closing the feed failed: %s", type(e).__name__)
+        awake.close()
+    return feed_done
 
 
 async def _start_live(live: LiveFeed) -> None:
@@ -198,15 +229,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 finally:
                     if starter is not None:
                         starter.cancel()
-                    await stop_tasks(stop, [starter, feed_task, jobs_task], SHUTDOWN_WAIT)
-                    try:
-                        await save_on_shutdown(service)
-                    finally:
-                        try:
-                            await feed.close()  # stops the live feed
-                        except Exception as e:
-                            log.warning("shutdown: closing the feed failed: %s", type(e).__name__)
-                        awake.close()
+                    await shutdown(stop, feed_task, [starter, jobs_task], service, feed, awake)
             finally:
                 await db.close()
         finally:
