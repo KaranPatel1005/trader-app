@@ -136,7 +136,8 @@ class LiveFeed:
 
     async def _dispose(self, conn: _Conn) -> None:
         """Best-effort unsubscribe of everything on the feed, then close it. Once per feed. In a task that is
-        being cancelled, only the close runs, in a worker thread that is not awaited."""
+        being cancelled, or cancelled before the close began, the close runs in a worker thread that is not
+        awaited, and the cancel goes through."""
         if conn.closed:
             return
         conn.closed = True
@@ -146,18 +147,27 @@ class LiveFeed:
             # now, so the cancel is never held up by up to 30 s of best-effort calls.
             asyncio.get_running_loop().run_in_executor(None, _close_quietly, conn.feed)
             return
-        async with self._io:
-            tokens = list(conn.subscribed.values())
-            if tokens:
+        closing = False
+        try:
+            async with self._io:
+                tokens = list(conn.subscribed.values())
+                if tokens:
+                    try:
+                        await self._call(conn.feed.unsubscribe_ltp, _instruments(tokens),
+                                         timeout=min(UNSUBSCRIBE_TIMEOUT, self._call_timeout))
+                    except Exception as e:
+                        log.warning("live feed: unsubscribe failed (%s)", _kind(e))
+                closing = True  # from here the close runs in its own thread, even if we stop waiting for it
                 try:
-                    await self._call(conn.feed.unsubscribe_ltp, _instruments(tokens),
-                                     timeout=min(UNSUBSCRIBE_TIMEOUT, self._call_timeout))
+                    await self._call(conn.feed.close)
                 except Exception as e:
-                    log.warning("live feed: unsubscribe failed (%s)", _kind(e))
-            try:
-                await self._call(conn.feed.close)
-            except Exception as e:
-                log.warning("live feed: close failed (%s)", _kind(e))
+                    log.warning("live feed: close failed (%s)", _kind(e))
+        except asyncio.CancelledError:
+            # Cancelled (kill switch, shutdown) before the close began: close it off the loop, unawaited, so
+            # the feed is never left open and the cancel still goes through.
+            if not closing:
+                asyncio.get_running_loop().run_in_executor(None, _close_quietly, conn.feed)
+            raise
 
     async def _drop(self) -> None:
         conn, self._conn = self._conn, None
@@ -218,6 +228,10 @@ class LiveFeed:
                     done.set()
             try:
                 tok = str(await self._call(lookup))
+            except asyncio.CancelledError:
+                if not done.is_set():  # the thread is still in the lookup: no second one until it returns
+                    self._stuck = done
+                raise
             except TokenRejected:
                 self._session.on_rejected()
                 raise

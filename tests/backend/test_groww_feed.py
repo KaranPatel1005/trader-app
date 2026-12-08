@@ -635,3 +635,62 @@ async def test_cancelled_start_closes_its_new_feed_without_waiting(monkeypatch):
     # The lock was released: the next upkeep starts a new feed.
     await live.maintain(market_open=True)
     assert live.connected is True and len(client.feeds) == 2
+
+
+# ---- Post-final fix: a cancel during an old feed's disposal or a hung lookup leaks nothing ---------------------
+
+
+@pytest.mark.parametrize("hang_in", ["unsubscribe_ltp", "close"])
+async def test_cancel_while_disposing_the_old_feed_still_closes_it(monkeypatch, hang_in):
+    live, client, _, _, _, _ = make(["RELIANCE"])
+    await live.start()
+    old = client.feeds[0]
+    live._conn.broken = True  # the next due maintain rebuilds: it disposes of the old feed first
+    live._anchor = None
+    gate, entered = threading.Event(), threading.Event()
+    orig = getattr(FakeFeed, hang_in)
+
+    def hang(self, *args):
+        entered.set()
+        gate.wait(3)
+        return orig(self, *args)
+    monkeypatch.setattr(FakeFeed, hang_in, hang)
+    task = asyncio.create_task(live.maintain(market_open=True))
+    try:
+        await asyncio.to_thread(entered.wait, 2)
+        task.cancel()  # the kill switch or shutdown, mid-disposal
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 0.5)
+    finally:
+        gate.set()
+    await live.stop()  # finds no feed: the old one is closed all the same
+    await _until(lambda: old.closed >= 1)
+    await asyncio.sleep(0.05)
+    assert old.closed == 1 and len(client.feeds) == 1
+
+
+async def test_cancel_during_a_hung_lookup_still_blocks_a_second_lookup_thread():
+    live, client, _, _, clock, _ = make(["S0", "S1"])
+    gate, entered = threading.Event(), []
+    orig = client.exchange_token
+
+    def hung(symbol):
+        entered.append(symbol)
+        gate.wait(5)
+        return orig(symbol)
+    client.exchange_token = hung
+    try:
+        task = asyncio.create_task(live.maintain(market_open=True))
+        await _until(lambda: entered)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        clock.advance(60)
+        await live.maintain(market_open=True)  # the download thread is still stuck: no second one
+        assert entered == ["S0"] and live.connected is False
+    finally:
+        gate.set()
+    await _until(lambda: client.lookups == ["S0"])
+    clock.advance(180)
+    await live.maintain(market_open=True)
+    assert live.connected is True
