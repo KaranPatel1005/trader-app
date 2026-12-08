@@ -3,8 +3,9 @@
 Each step runs these in order, one after another (never concurrently), each isolated so one failing
 cannot stop the others; a failure is logged as its exception type name only:
 
-1. The scheduled Groww login: when the feed is switched on and the session says it is due (08:45 on
-   trading days, then its own 5-minute retry spacing).
+1. The scheduled Groww login: when the feed is switched on, before 15:30, and the session says it is due
+   (08:45 on trading days, then its own 5-minute retry spacing). After 15:30 only on-demand logins happen
+   (Decision 3), so failed scheduled retries cannot use up the off-window sub-cap.
 2. The day saver, at most once per SAVER_EVERY (its empty runs still query the fills table; it gates
    only runs that find work).
 3. Keep-awake: on from 08:25 to 16:00 IST on trading days, and up to 16:30 while the day saver still has
@@ -24,6 +25,7 @@ from pathlib import Path
 
 from backend.clock import Clock
 from backend.logs import rotate_plain
+from backend.market.groww_session import WINDOW_END as LOGIN_WINDOW_END
 from backend.ops.keepawake import KeepAwake
 from engine.calendar import SessionClock
 from engine.core import IST
@@ -70,7 +72,8 @@ class DailyJobs:
                 log.warning("daily jobs: %s failed: %s", name, type(e).__name__)
 
     async def _login(self, now: dt.datetime) -> None:
-        if self._groww is not None and self._feed_enabled() and self._groww.due(now):
+        if (self._groww is not None and now.time() < LOGIN_WINDOW_END and self._feed_enabled()
+                and self._groww.due(now)):
             await self._groww.ensure_login()
 
     async def _save(self, now: dt.datetime) -> None:

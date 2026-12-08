@@ -253,3 +253,27 @@ async def test_provider_unavailable_is_a_poll_failure(svc, clock):
     with pytest.raises(ProviderUnavailable):
         await feed.run_once()
     assert svc.exchange.state.last_ticks["TCS"].ltp == 3914.0
+
+
+async def test_switch_off_while_catching_up_stops_live_feed(svc, clock, provider, admin, monkeypatch):
+    live = FakeLive({"TCS": 1.0})
+    feed = FeedLoop(svc, provider, clock, 1.0, source=GrowwPrices(live, provider))
+    monkeypatch.setattr(svc, "_catching_up", True)
+    monkeypatch.setattr(svc, "retry_catch_up", _no_retry)
+    await feed.run_once()
+    assert live.maintained == [] and live.stops == 0  # feed on, market open: never started while catching up
+    await switch_feed(svc, admin, False)
+    await feed.run_once()
+    await feed.run_once()
+    assert live.stops == 1 and live.maintained == [] and live.snapshots == 0
+    assert provider._ltp_calls == []
+
+
+async def test_market_close_while_catching_up_drops_live_feed(svc, clock, provider, monkeypatch):
+    live = FakeLive()
+    feed = FeedLoop(svc, provider, clock, 1.0, source=GrowwPrices(live, provider))
+    monkeypatch.setattr(svc, "_catching_up", True)
+    monkeypatch.setattr(svc, "retry_catch_up", _no_retry)
+    clock.set(ist("2026-12-08 15:31"))
+    await feed.run_once()
+    assert live.maintained == [False] and live.snapshots == 0

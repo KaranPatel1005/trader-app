@@ -53,6 +53,7 @@ log = logging.getLogger(__name__)
 HOST, PORT = "127.0.0.1", 8000
 GROWW_PER_SECOND, GROWW_PER_MINUTE = 8, 250
 PLAIN_LOGS = ("launchd-backend.log", "tunnel.log")
+SHUTDOWN_WAIT = 2.0  # seconds the loops get to finish their step before they are cancelled
 
 
 async def save_on_shutdown(service) -> None:
@@ -74,6 +75,25 @@ async def publish_endpoint(settings: Settings, write) -> None:
 def watch_tunnel(settings: Settings) -> bool:
     """The quick-tunnel watcher runs only without PUBLIC_URL and without DEV_CLOCK_START."""
     return settings.dev_clock_start is None and not settings.public_url
+
+
+def live_start_wanted(service, feed_enabled: bool, now) -> bool:
+    """The startup live-feed attempt: feed on, market open, and not catching up (the first maintain after
+    the catch-up starts it then)."""
+    return feed_enabled and not service.catching_up and service.session.is_open(now)
+
+
+async def stop_tasks(stop: asyncio.Event, tasks, timeout: float = SHUTDOWN_WAIT) -> None:
+    """Signal the loops to stop, give them `timeout` to finish their step, then cancel what is left, so a
+    long step (a login, a day-saver run) cannot hold shutdown past launchd's exit timeout."""
+    stop.set()
+    tasks = [t for t in tasks if t is not None]
+    if not tasks:
+        return
+    _, pending = await asyncio.wait(tasks, timeout=timeout)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _start_live(live: LiveFeed) -> None:
@@ -168,8 +188,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 await service.start()
                 await publish_endpoint(settings, write_endpoint)
                 starter = None
-                if (live is not None and feed_enabled()
-                        and service.session.is_open(clock.now())):
+                if live is not None and live_start_wanted(service, feed_enabled(), clock.now()):
                     starter = asyncio.create_task(_start_live(live))
                 stop = asyncio.Event()
                 feed_task = asyncio.create_task(feed.run_forever(stop))
@@ -177,11 +196,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 try:
                     yield
                 finally:
-                    stop.set()
                     if starter is not None:
                         starter.cancel()
-                        await asyncio.gather(starter, return_exceptions=True)
-                    await asyncio.gather(feed_task, jobs_task, return_exceptions=True)
+                    await stop_tasks(stop, [starter, feed_task, jobs_task], SHUTDOWN_WAIT)
                     try:
                         await save_on_shutdown(service)
                     finally:

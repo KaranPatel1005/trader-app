@@ -224,3 +224,14 @@ async def test_run_forever_steps_until_stopped():
     stop.set()
     await asyncio.wait_for(task, 1)
     assert len(awake.calls) >= 2 and saver.runs == 1
+
+
+async def test_jobs_no_scheduled_login_after_1530():
+    groww = FakeGroww(due=True)
+    j, clock, _ = jobs(ist("2026-12-08 15:29"), groww=groww)
+    await j.run_once()
+    assert groww.logins == 1
+    for t in ("15:30", "15:31", "18:00"):
+        clock.set(ist(f"2026-12-08 {t}"))
+        await j.run_once()
+    assert groww.logins == 1

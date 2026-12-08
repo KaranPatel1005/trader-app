@@ -176,3 +176,114 @@ def test_main_runs_uvicorn_without_its_log_config(monkeypatch):
     app, kw = seen["run"]
     assert app == seen["app"] and app[1] is seen["logging"]
     assert kw == {"host": "127.0.0.1", "port": 8000, "log_config": None}
+
+
+# ---- Task 7 fix round 1: startup gating and bounded shutdown -----------------------------------
+
+import time as _time  # noqa: E402
+import types  # noqa: E402
+
+from tests.helpers import ist  # noqa: E402
+
+
+def _svc(catching_up: bool, open_: bool):
+    return types.SimpleNamespace(catching_up=catching_up,
+                                 session=types.SimpleNamespace(is_open=lambda now: open_))
+
+
+def test_live_start_wanted_only_when_on_open_and_not_catching_up():
+    now = ist("2026-12-08 10:00")
+    assert main_mod.live_start_wanted(_svc(False, True), True, now) is True
+    assert main_mod.live_start_wanted(_svc(True, True), True, now) is False   # catching up
+    assert main_mod.live_start_wanted(_svc(False, True), False, now) is False  # feed off
+    assert main_mod.live_start_wanted(_svc(False, False), True, now) is False  # market closed
+
+
+async def test_stop_tasks_cancels_a_step_that_blocks():
+    stop = asyncio.Event()
+    finished = asyncio.create_task(stop.wait())
+    blocked = asyncio.create_task(asyncio.Event().wait())
+    t0 = _time.monotonic()
+    await main_mod.stop_tasks(stop, [finished, None, blocked], timeout=0.05)
+    assert _time.monotonic() - t0 < 1.0
+    assert finished.done() and not finished.cancelled() and blocked.cancelled()
+
+
+def test_shutdown_completes_when_a_jobs_step_blocks(monkeypatch):
+    """Lifespan level: DailyJobs stuck in a step (a slow login) is cancelled after SHUTDOWN_WAIT, and the
+    save, the feed close, keep-awake and the storage client close all still run."""
+    seen: list[str] = []
+
+    class FakeDb:
+        def __init__(self, url):
+            pass
+
+        async def open(self):
+            seen.append("db.open")
+
+        async def close(self):
+            seen.append("db.close")
+
+    class FakeService:
+        catching_up = False
+        settings = types.SimpleNamespace(feed_enabled=True, universe=())
+        session = types.SimpleNamespace(is_open=lambda now: False)
+        provider_name = "groww"
+
+        def __init__(self, *a, **k):
+            pass
+
+        async def start(self):
+            seen.append("service.start")
+
+        async def save_if_dirty(self):
+            seen.append("save")
+
+    class FakeFeedLoop:
+        def __init__(self, *a, **k):
+            pass
+
+        async def run_forever(self, stop):
+            await stop.wait()
+
+        async def close(self):
+            seen.append("feed.close")
+
+    class StuckJobs:
+        def __init__(self, *a, **k):
+            pass
+
+        async def run_forever(self, stop):
+            seen.append("jobs.step")
+            await asyncio.Event().wait()  # never returns, ignores stop
+
+    class FakeAwake:
+        def close(self):
+            seen.append("awake.close")
+
+    class FakeStorage:
+        def __init__(self, *a, **k):
+            pass
+
+        async def ensure_bucket(self):
+            seen.append("storage.ensure")
+
+        async def aclose(self):
+            seen.append("storage.aclose")
+
+    _no_network(monkeypatch)
+    for name, value in (("PoolDatabase", FakeDb), ("ExchangeService", FakeService), ("FeedLoop", FakeFeedLoop),
+                        ("DailyJobs", StuckJobs), ("KeepAwake", FakeAwake), ("StorageClient", FakeStorage),
+                        ("SHUTDOWN_WAIT", 0.1)):
+        monkeypatch.setattr(main_mod, name, value)
+    app = build_app(_base(feed="groww", public_url="https://x.example"))
+
+    async def no_endpoint(settings, write):
+        return None
+
+    monkeypatch.setattr(main_mod, "publish_endpoint", no_endpoint)
+    with TestClient(app):
+        t0 = _time.monotonic()
+    assert _time.monotonic() - t0 < 3  # not held by the stuck step
+    assert "jobs.step" in seen
+    assert seen[-5:] == ["save", "feed.close", "awake.close", "db.close", "storage.aclose"]

@@ -9,7 +9,9 @@ the close, and save a changed snapshot every 30 s. Prices only: there is no orde
 Prices come from a PriceSource (backend/market/sources.py): PollAll for the fake feed (the whole
 universe every step, as before) or GrowwPrices (live feed plus batch-LTP fallback). The source's
 `maintain` runs every step that is not catching up (it drops the live feed when the feed is
-switched off), and every step ends with the service's "Prices delayed" check.
+switched off), and every step ends with the service's "Prices delayed" check. While catching up,
+`maintain` runs only when the feed is off or the market closed, so a switch-off always drops the live
+feed but the feed is never started before the catch-up is done.
 """
 import asyncio
 import datetime as dt
@@ -41,8 +43,19 @@ class FeedLoop:
     async def run_once(self) -> None:
         service, now = self._service, self._clock.now()
         if service.catching_up:
+            # The kill switch and the close still drop the live feed while catching up; the feed is
+            # never (re)started until the catch-up is done.
+            market_open, enabled = service.session.is_open(now), service.settings.feed_enabled
+            problem: Exception | None = None
+            if not enabled or not market_open:
+                try:
+                    await self._source.maintain(now, market_open, enabled)
+                except Exception as e:
+                    problem = e
             await self._retry(now)
             await service.check_delayed()
+            if problem is not None:
+                raise problem
             return
         problem: Exception | None = None
         market_open, enabled = service.session.is_open(now), service.settings.feed_enabled
