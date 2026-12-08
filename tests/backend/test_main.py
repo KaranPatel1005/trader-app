@@ -20,14 +20,34 @@ def test_build_app_requires_settings(monkeypatch):
             pass
 
 
+def test_failed_settings_check_still_closes_admin_client(monkeypatch):
+    monkeypatch.delenv("SUPABASE_SECRET_KEY", raising=False)
+    closed = []
+
+    async def aclose(self) -> None:
+        closed.append(True)
+
+    monkeypatch.setattr(SupabaseAdmin, "aclose", aclose)
+    s = Settings(_env_file=None, database_url="postgresql://x@127.0.0.1:1/x",
+                 supabase_url="http://127.0.0.1:1")
+    with pytest.raises(RuntimeError, match="SUPABASE_SECRET_KEY"):
+        with TestClient(build_app(s)):
+            pass
+    assert closed == [True]
+
+
 def test_build_app_wires_admin_and_quiets_pool_logs(monkeypatch):
-    monkeypatch.setattr(logging.getLogger("psycopg.pool"), "level", logging.NOTSET)
+    for name in ("psycopg.pool", "httpx2", "httpcore"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.NOTSET)
     s = Settings(_env_file=None, database_url="postgresql://x@127.0.0.1:1/x",
                  supabase_url="http://127.0.0.1:1", supabase_secret_key="not-a-real-key")
     app = build_app(s)
     assert isinstance(app.state.admin, SupabaseAdmin)
     assert "not-a-real-key" not in repr(app.state.admin)
     assert logging.getLogger("psycopg.pool").level == logging.ERROR
+    # httpx2/httpcore INFO lines carry full request URLs (Supabase admin calls, the JWKS URL).
+    assert logging.getLogger("httpx2").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
 
 
 class ShutdownService:

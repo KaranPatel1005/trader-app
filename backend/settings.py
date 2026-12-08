@@ -31,7 +31,13 @@ class Settings(BaseSettings):
         return v
 
     def require(self, *fields: str) -> None:
-        missing = [f.upper() for f in fields if getattr(self, f) in (None, "")]
+        """Raise naming every field that is unset, empty or only whitespace (SecretStr too)."""
+        def blank(value) -> bool:
+            if isinstance(value, SecretStr):
+                value = value.get_secret_value()
+            return value is None or (isinstance(value, str) and not value.strip())
+
+        missing = [f.upper() for f in fields if blank(getattr(self, f))]
         if missing:
             raise RuntimeError(f"Missing setting(s) in .env: {', '.join(missing)}")
 

@@ -46,6 +46,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     settings = settings if settings is not None else Settings()
     # A failed pool connect would otherwise log the host, port and user.
     logging.getLogger("psycopg.pool").setLevel(logging.ERROR)
+    # Their INFO lines carry full request URLs (Supabase admin calls, the JWKS fetch).
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     # Nothing below connects; the lifespan checks the settings first.
     url = settings.database_url.get_secret_value() if settings.database_url else ""
     supabase_url = settings.supabase_url or ""
@@ -61,8 +64,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        settings.require("database_url", "supabase_url", "supabase_secret_key")
         try:
+            settings.require("database_url", "supabase_url", "supabase_secret_key")
             await db.open()
             try:
                 await service.start()

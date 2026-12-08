@@ -28,3 +28,13 @@ def test_default_universe():
     u = default_universe()
     assert len(u) == 100 == len(set(u)) and {"M&M", "BAJAJ-AUTO", "TCS"} <= set(u)
     assert all(s and "|" not in s and s == s.upper() for s in u)
+
+
+def test_require_treats_empty_and_blank_as_missing(monkeypatch):
+    for k in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_SECRET_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    s = Settings(_env_file=None, database_url="", supabase_url="  ",
+                 supabase_secret_key=" \t")
+    with pytest.raises(RuntimeError, match="DATABASE_URL, SUPABASE_URL, SUPABASE_SECRET_KEY"):
+        s.require("database_url", "supabase_url", "supabase_secret_key")
+    Settings(_env_file=None, database_url="postgresql://x@h/db").require("database_url")
