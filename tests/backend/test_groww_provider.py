@@ -1,4 +1,5 @@
 """GrowwProvider over PricesOnlyClient, with a fake SDK object injected. Nothing reaches Groww."""
+import asyncio
 import copy
 import datetime as dt
 import logging
@@ -487,3 +488,70 @@ async def test_candles_all_outside_session_logs_one_warning(caplog):
     p2, _, _ = provider(FakeSDK(candles=[]))
     assert await p2.get_intraday_candles("TCS", DAY) == []
     assert not caplog.records
+
+
+# ---------------------------------------------------------------- task 4 fix round 1: closing a feed
+
+
+class FakeSocket:
+    def __init__(self, fail=None):
+        self.closed = 0
+        self.fail = fail
+
+    async def close(self):
+        self.closed += 1
+        if self.fail:
+            raise self.fail
+
+
+class FakeNats:
+    """Like growwapi's NatsClient: an event loop running forever on a daemon thread, and a socket."""
+
+    def __init__(self, fail=None):
+        self._socket = FakeSocket(fail)
+        self._loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self.thread.start()
+
+
+class FakeRegistry:
+    _nats_clients: dict = {}
+
+
+def _closable(monkeypatch, fail=None):
+    from backend.market import groww_client
+    monkeypatch.setattr(groww_client, "GrowwFeed", FakeRegistry)
+    FakeRegistry._nats_clients = {}
+    inner = FakeGrowwFeed()
+    inner._client_key = ("jwt", "seed")
+    inner._nats_client = FakeNats(fail)
+    FakeRegistry._nats_clients[inner._client_key] = inner._nats_client
+    FakeRegistry._nats_clients[("other", "x")] = "keep"
+    return inner
+
+
+def test_feed_close_releases_registry_socket_and_thread(monkeypatch):
+    inner = _closable(monkeypatch)
+    feed = PricesOnlyFeed(inner)
+    feed.close()
+    nats = inner._nats_client
+    nats.thread.join(2)
+    assert not nats.thread.is_alive()
+    assert nats._socket.closed == 1
+    assert FakeRegistry._nats_clients == {("other", "x"): "keep"}
+    feed.close()  # idempotent
+    assert nats._socket.closed == 1
+    nats._loop.close()
+
+
+def test_feed_close_translates_errors_without_context_and_still_stops(monkeypatch):
+    inner = _closable(monkeypatch, fail=RuntimeError("Bearer eyJa.b.c"))
+    feed = PricesOnlyFeed(inner)
+    with pytest.raises(ProviderUnavailable) as ei:
+        feed.close()
+    assert str(ei.value) == "RuntimeError"
+    _no_chain(ei.value)
+    inner._nats_client.thread.join(2)
+    assert not inner._nats_client.thread.is_alive()
+    inner._nats_client._loop.close()
+    feed.close()  # a second call does nothing

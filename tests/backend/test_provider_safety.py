@@ -64,16 +64,49 @@ def test_groww_client_calls_only_allowlisted_sdk_methods():
                 continue
             assert isinstance(up, ast.Attribute), f"SDK object used bare at line {node.lineno}"
             call = parent.get(up)
-            assert isinstance(call, ast.Call) and call.func is up, f"SDK attribute not called, line {up.lineno}"
-            called.add(up.attr)
+            if isinstance(call, ast.Call) and call.func is up:
+                called.add(up.attr)
+                continue
+            _check_close_use(node, parent)
         elif node.value.id in SDK_CLASSES:
             if isinstance(up, ast.Call) and up.func is node:
                 called.add(node.attr)
+            elif (node.value.id, node.attr) == ("GrowwFeed", "_nats_clients"):
+                call = parent.get(up)
+                assert (isinstance(up, ast.Attribute) and up.attr == "pop" and isinstance(call, ast.Call)
+                        and call.func is up and _in_feed_close(node, parent)), f"registry use at line {node.lineno}"
             else:
                 assert CONSTANT.match(node.attr), f"{node.value.id}.{node.attr} at line {node.lineno}"
     assert slot_uses > 0 and called, "the AST walk found nothing; the test is not looking at the right code"
     _check_constructed_objects(tree, parent)
     assert called <= SDK_CALLS_ALLOWED, called - SDK_CALLS_ALLOWED
+
+
+# PricesOnlyFeed.close() tears the SDK feed down (growwapi 1.5.0 internals). These exact chains on self.__feed
+# are allowed there and nowhere else: (attribute chain, whether the chain is called). A chain that is not called
+# must be passed straight in as a call argument, never stored.
+CLOSE_FEED_USES = {("_client_key", False), ("_nats_client._socket.close", True), ("_nats_client._loop", False),
+                   ("_nats_client._loop.call_soon_threadsafe", True), ("_nats_client._loop.stop", False)}
+
+
+def _in_feed_close(node: ast.AST, parent: dict) -> bool:
+    funcs = [a for a in _ancestors(node, parent) if isinstance(a, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    classes = [a for a in _ancestors(node, parent) if isinstance(a, ast.ClassDef)]
+    return bool(funcs) and funcs[0].name == "close" and bool(classes) and classes[0].name == "PricesOnlyFeed"
+
+
+def _check_close_use(slot: ast.Attribute, parent: dict) -> None:
+    assert slot.attr in {"__feed", "_PricesOnlyFeed__feed"}, f"SDK attribute not called, line {slot.lineno}"
+    attrs, top = [], slot
+    while isinstance(parent.get(top), ast.Attribute) and parent[top].value is top:
+        top = parent[top]
+        attrs.append(top.attr)
+    up = parent.get(top)
+    is_called = isinstance(up, ast.Call) and up.func is top
+    key = (".".join(attrs), is_called)
+    assert key in CLOSE_FEED_USES and _in_feed_close(slot, parent), f"SDK feed use {key} at line {slot.lineno}"
+    if not is_called:
+        assert isinstance(up, ast.Call) and top in up.args, f"SDK feed internal stored, line {slot.lineno}"
 
 
 def _is_sdk_constructor(node: ast.AST) -> bool:
@@ -118,6 +151,25 @@ def test_ast_check_catches_an_alias_of_a_constructed_sdk_object():
     _check_constructed_objects(ok, _parents(ok))
 
 
+def test_close_allowlist_rejects_other_feed_internals():
+    def check(src):
+        tree = ast.parse(src)
+        par = _parents(tree)
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.attr == "__feed":
+                _check_close_use(n, par)
+
+    ok = "class PricesOnlyFeed:\n    def close(self):\n        f(self.__feed._client_key)\n"
+    check(ok)
+    for bad in ("class PricesOnlyFeed:\n    def close(self):\n        x = self.__feed._nats_client\n",
+                "class PricesOnlyFeed:\n    def close(self):\n        self.__feed.groww_api.place_x()\n",
+                "class PricesOnlyFeed:\n    def close(self):\n        self.__feed._nats_client._socket.publish()\n",
+                "class PricesOnlyFeed:\n    def other(self):\n        f(self.__feed._client_key)\n",
+                "class Other:\n    def close(self):\n        f(self.__feed._client_key)\n"):
+        with pytest.raises(AssertionError):
+            check(bad)
+
+
 def test_sdk_reachable_only_through_groww_client():
     files = sorted((ROOT / "backend").rglob("*.py"))
     assert GROWW_CLIENT in files and len(files) > 10
@@ -131,7 +183,7 @@ def test_sdk_reachable_only_through_groww_client():
 
 @pytest.mark.parametrize("cls,allowed", [
     (PricesOnlyClient, {"login", "ltp", "quote", "candles", "exchange_token", "make_feed"}),
-    (PricesOnlyFeed, {"subscribe_ltp", "get_ltp", "unsubscribe_ltp"})])
+    (PricesOnlyFeed, {"subscribe_ltp", "get_ltp", "unsubscribe_ltp", "close"})])
 def test_wrappers_expose_allowlist_only(cls, allowed):
     assert {n for n in dir(cls) if not n.startswith("_")} == allowed
     assert not hasattr(cls, "__getattr__")

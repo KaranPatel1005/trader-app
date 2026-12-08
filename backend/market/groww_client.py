@@ -7,6 +7,7 @@ leads back to the SDK exception, its message or its frames.
 
 Neither wrapper can be pickled or copied, so the SDK object cannot leave its slot that way either.
 """
+import asyncio
 import datetime as dt
 import math
 
@@ -23,6 +24,7 @@ CANDLE_INTERVAL_MIN_1 = GrowwAPI.CANDLE_INTERVAL_MIN_1
 
 MAX_LTP_SYMBOLS = 50
 CALL_TIMEOUT = 10  # seconds, passed to every SDK data call that takes a timeout (the SDK default is none)
+FEED_CLOSE_TIMEOUT = 5  # seconds to wait for a feed's socket to close
 
 # Error codes that mean the access token is no good. "401"/"403" are what the SDK's own auth exceptions carry;
 # GA005 ("User not authorised to perform this operation") is the documented FAILURE-envelope code, which the
@@ -64,15 +66,46 @@ class _NoCopy:
 
 
 class PricesOnlyFeed(_NoCopy):
-    """Wraps a GrowwFeed object. Only LTP subscribe, read and unsubscribe are forwarded."""
+    """Wraps a GrowwFeed object. Only LTP subscribe, read and unsubscribe are forwarded, plus close() to tear
+    it down."""
 
-    __slots__ = ("__feed",)
+    __slots__ = ("__feed", "__closed")
 
     def __init__(self, feed) -> None:
         self.__feed = feed
+        self.__closed = False
 
     def __repr__(self) -> str:
         return "PricesOnlyFeed()"
+
+    def close(self) -> None:
+        """Releases the feed's socket, thread and the feed object itself. Idempotent.
+
+        In growwapi 1.5.0 each GrowwFeed registers its NatsClient in the class-level dict GrowwFeed._nats_clients
+        under a per-instance key, and nothing ever removes it. That client's callback keeps the feed alive, and its
+        event loop runs forever on a daemon thread with the socket open. So this method removes the entry, closes
+        the NATS connection on the client's own loop (bounded wait), and stops that loop, which ends the thread.
+        """
+        if self.__closed:
+            return
+        self.__closed = True
+        err = None
+        try:
+            GrowwFeed._nats_clients.pop(self.__feed._client_key, None)
+            done = asyncio.run_coroutine_threadsafe(self.__feed._nats_client._socket.close(),
+                                                    self.__feed._nats_client._loop)
+            try:
+                done.result(timeout=FEED_CLOSE_TIMEOUT)
+            finally:
+                done.cancel()
+        except Exception as e:
+            err = _translated(e)
+        try:
+            self.__feed._nats_client._loop.call_soon_threadsafe(self.__feed._nats_client._loop.stop)
+        except Exception as e:
+            err = err or _translated(e)
+        if err is not None:
+            raise err
 
     def subscribe_ltp(self, instruments: list[dict]):
         """Polling mode: no callback is passed (Decision 4)."""
