@@ -26,6 +26,7 @@ RETRY = timedelta(minutes=5)
 DAILY_ATTEMPT_CAP = 120
 OFF_WINDOW_CAP = 10
 WINDOW_END = time(15, 30)
+LOGIN_TIMEOUT = 45.0  # seconds; GrowwAPI() makes a GET with no timeout, so the attempt is bounded here
 
 NOT_LOGGED_IN = "Price feed not logged in"
 
@@ -44,13 +45,16 @@ def _attempt(read, totp, login):
 
 class GrowwSession:
     def __init__(self, clock: Clock, sessions: SessionClock, enabled: Callable[[], bool],
-                 read=read_secret, login=PricesOnlyClient.login, totp=default_totp) -> None:
+                 read=read_secret, login=PricesOnlyClient.login, totp=default_totp,
+                 login_timeout: float = LOGIN_TIMEOUT) -> None:
         self._clock = clock
         self._sessions = sessions
         self._enabled = enabled
         self._read = read
         self._login = login
         self._totp = totp
+        self._login_timeout = login_timeout
+        self._attempt_seq = 0
         self._lock = asyncio.Lock()
         self._client: PricesOnlyClient | None = None
         self._minted_at: dt.datetime | None = None
@@ -112,12 +116,20 @@ class GrowwSession:
     async def ensure_login(self, force: bool = False) -> bool:
         if not self._enabled():
             return False
+        # The lock is held only while an attempt is in flight (every other path inside it is synchronous),
+        # and that attempt has already bumped the counter, so a caller arriving now must wait for a change
+        # past the in-flight attempt's number before it may try again.
+        seen_seq = self._attempt_seq - (1 if self._lock.locked() else 0)
         async with self._lock:
             now = self._now()
             self._drop_if_expired(now)
             if self._valid(now):
                 return True
             if not self._enabled():
+                return False
+            # Another caller made an attempt while this one waited for the lock: share its outcome
+            # instead of trying again, even with force=True (force skips the spacing, not this).
+            if self._attempt_seq != seen_seq:
                 return False
             if not force and self._last_attempt is not None and now - self._last_attempt < RETRY:
                 return False
@@ -128,17 +140,21 @@ class GrowwSession:
             if not in_window and self._off_window_today >= OFF_WINDOW_CAP:
                 return False
             self._last_attempt = now
+            self._attempt_seq += 1
             self._attempts_today += 1
             if not in_window:
                 self._off_window_today += 1
             try:
-                client = await asyncio.to_thread(_attempt, self._read, self._totp, self._login)
-            except Exception as e:
+                # On timeout the worker thread may linger, but the lock is freed and the attempt counts as failed.
+                client = await asyncio.wait_for(
+                    asyncio.to_thread(_attempt, self._read, self._totp, self._login),
+                    timeout=self._login_timeout)
+            except Exception as e:  # TimeoutError included
                 self.last_error = type(e).__name__
                 log.warning("groww login failed: %s", type(e).__name__)
                 return False
             self._client = client
-            self._minted_at = now
+            self._minted_at = self._now()
             self.last_error = None
             return True
 

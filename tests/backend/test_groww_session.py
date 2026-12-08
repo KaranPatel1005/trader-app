@@ -2,11 +2,10 @@
 import asyncio
 import datetime as dt
 import logging
-import warnings
+import threading
 
 import pytest
 from pydantic import SecretStr
-from pyotp.exceptions import InsecureSecretWarning
 
 from backend.clock import ManualClock
 from backend.market import groww_client
@@ -55,12 +54,12 @@ def fake_totp(secret: SecretStr) -> str:
     return "123456"
 
 
-def make(start: dt.datetime, login: FakeLogin | None = None, enabled=lambda: True):
+def make(start: dt.datetime, login: FakeLogin | None = None, enabled=lambda: True, **kw):
     clock = ManualClock(start)
-    read = FakeRead()
+    read = kw.pop("read", None) or FakeRead()
     login = login or FakeLogin()
     session = GrowwSession(clock, SessionClock(load_holidays()), enabled,
-                           read=read, login=login, totp=fake_totp)
+                           read=read, login=login, totp=kw.pop("totp", fake_totp), **kw)
     return session, clock, read, login
 
 
@@ -182,9 +181,7 @@ async def test_disabled_feed_never_attempts():
 
 
 def test_default_totp_on_secretstr():
-    with warnings.catch_warnings():                      # pyotp warns on an 80-bit secret; the brief's value is 80-bit
-        warnings.simplefilter("ignore", InsecureSecretWarning)
-        code = default_totp(SecretStr("JBSWY3DPEHPK3PXP"))
+    code = default_totp(SecretStr("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"))   # 160-bit: pyotp does not warn
     assert len(code) == 6 and code.isdigit()
 
 
@@ -275,3 +272,101 @@ def test_prices_only_client_login_hides_sdk_errors(fake_sdk, where):
 
 def test_not_logged_in_is_provider_unavailable():
     assert issubclass(NotLoggedIn, ProviderUnavailable)
+
+
+class BlockingLogin(FakeLogin):
+    """Stands in for GrowwAPI() hanging on a GET with no timeout."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+
+    def __call__(self, token, code):
+        self.calls.append((token.get_secret_value(), code))
+        self.release.wait(10)
+        raise RuntimeError("released")
+
+
+async def test_stalled_login_times_out_and_frees_the_lock(caplog):
+    login = BlockingLogin()
+    session, clock, _, _ = make(at(8, 9, 0), login, login_timeout=0.1)
+    try:
+        with caplog.at_level(logging.WARNING):
+            results = await asyncio.wait_for(
+                asyncio.gather(session.client(), session.client(), return_exceptions=True), timeout=5)
+        assert all(isinstance(r, NotLoggedIn) for r in results)
+        assert len(login.calls) == 1                     # the waiting caller shares the timed-out attempt
+        assert session.status()["last_error"] == "TimeoutError"
+        assert "groww login failed: TimeoutError" in caplog.text
+        clock.set(at(8, 9, 5))                           # the lock is free: the next retry runs
+        with pytest.raises(NotLoggedIn):
+            await asyncio.wait_for(session.client(), timeout=5)
+        assert len(login.calls) == 2
+    finally:
+        login.release.set()
+
+
+async def test_forced_callers_waiting_on_a_failed_attempt_do_not_retry():
+    login = FakeLogin(fail=RuntimeError("down"), delay=0.05)
+    session, _, _, _ = make(at(8, 9, 0), login)
+    results = await asyncio.gather(*(session.ensure_login(force=True) for _ in range(5)))
+    assert results == [False] * 5
+    assert len(login.calls) == 1
+
+
+async def test_mint_time_is_taken_after_login_returns():
+    clock = ManualClock(at(9, 5, 59))
+
+    def slow_login(token, code):
+        clock.set(at(9, 6, 0, ))                          # login completes after the 06:00 boundary
+        return object()
+
+    session = GrowwSession(clock, SessionClock(load_holidays()), lambda: True,
+                           read=FakeRead(), login=slow_login, totp=fake_totp)
+    assert await session.ensure_login() is True
+    assert session.status()["logged_in_at"] == at(9, 6, 0).isoformat()
+    assert session.status()["logged_in"] is True
+
+
+async def test_off_window_attempts_count_toward_daily_cap():
+    login = FakeLogin(fail=RuntimeError("down"))
+    session, clock, _, _ = make(at(8, 7, 0), login)
+    for _ in range(OFF_WINDOW_CAP + 5):
+        await session.ensure_login(force=True)
+    assert len(login.calls) == OFF_WINDOW_CAP
+    clock.set(at(8, 9, 0))
+    for _ in range(DAILY_ATTEMPT_CAP + 5):
+        await session.ensure_login(force=True)
+    assert len(login.calls) == DAILY_ATTEMPT_CAP
+    assert session.status()["attempts_today"] == DAILY_ATTEMPT_CAP
+
+
+async def test_weekend_on_demand_hits_off_window_subcap():
+    login = FakeLogin(fail=RuntimeError("down"))
+    session, clock, _, _ = make(at(12, 9, 0), login)    # Saturday: the whole day is off-window
+    t = at(12, 9, 0)
+    while t < at(12, 15, 0):
+        clock.set(t)
+        with pytest.raises(NotLoggedIn):
+            await session.client()
+        t += dt.timedelta(minutes=1)
+    assert len(login.calls) == OFF_WINDOW_CAP
+
+
+async def test_read_and_totp_run_off_the_event_loop_thread():
+    loop_thread = threading.current_thread()
+    seen = []
+    plain_read = FakeRead()
+
+    def read(account):
+        seen.append(("read", threading.current_thread()))
+        return plain_read(account)
+
+    def totp(secret):
+        seen.append(("totp", threading.current_thread()))
+        return fake_totp(secret)
+
+    session, _, _, login = make(at(8, 9, 0), read=read, totp=totp)
+    await session.client()
+    assert [k for k, _ in seen] == ["read", "read", "totp"]
+    assert all(t is not loop_thread for _, t in seen)
