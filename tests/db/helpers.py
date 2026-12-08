@@ -4,7 +4,7 @@ import asyncio
 import datetime as dt
 import json
 import uuid
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import asynccontextmanager
 
 import psycopg
 from psycopg import sql
@@ -99,12 +99,13 @@ class RecordingHub(Hub):
 
 class FailingDb:
     """Wraps a Database. Once armed, the next `transaction()` raises psycopg.OperationalError
-    (one shot). While `gate` is an unset asyncio.Event, `transaction()` sets `waiting` and
+    (one shot); once `read_armed`, the next `connection()` does. While `gate` is an unset asyncio.Event, `transaction()` sets `waiting` and
     blocks until the gate opens (to hold a save in the middle)."""
 
     def __init__(self, inner: Database):
         self._inner = inner
         self.armed = False
+        self.read_armed = False
         self.gate: asyncio.Event | None = None
         self.waiting = asyncio.Event()
 
@@ -119,8 +120,13 @@ class FailingDb:
         async with self._inner.transaction() as conn:
             yield conn
 
-    def connection(self) -> AbstractAsyncContextManager:
-        return self._inner.connection()
+    @asynccontextmanager
+    async def connection(self):
+        if self.read_armed:
+            self.read_armed = False
+            raise psycopg.OperationalError("simulated database read failure")
+        async with self._inner.connection() as conn:
+            yield conn
 
 
 def failing_db(db: Database) -> FailingDb:
@@ -130,6 +136,11 @@ def failing_db(db: Database) -> FailingDb:
 def arm_db_failure(svc) -> None:
     """Make the service's next database write fail."""
     svc._db.armed = True
+
+
+def arm_db_read_failure(svc) -> None:
+    """Make the service's next database read (connection()) fail."""
+    svc._db.read_armed = True
 
 
 async def one(conn, query: str, *args):

@@ -3,7 +3,9 @@ catch-up, and the read helpers."""
 import asyncio
 import dataclasses
 import datetime as dt
+import uuid
 
+import psycopg
 import pytest
 
 from backend.clock import ManualClock
@@ -15,7 +17,8 @@ from backend.service import ExchangeService, Refused, SaveFailed
 from backend.settings_store import WalletLimits
 from engine.core import Bar
 from tests.db.helpers import (
-    ScriptedProvider, arm_db_failure, failing_db, limit_buy, make_user, one, set_candles, set_fail,
+    ScriptedProvider, arm_db_failure, arm_db_read_failure, failing_db, limit_buy, make_user, one,
+    set_candles, set_fail,
 )
 from tests.helpers import ist
 
@@ -617,3 +620,18 @@ async def _waiting(gated: GatedProvider, i: int) -> None:
     while len(gated.waiting) <= i:
         await asyncio.sleep(0)
     await gated.waiting[i].wait()
+
+
+async def test_failed_refusal_read_leaves_engine_unchanged(svc, conn, clock, learner):
+    """cancel on a later day closes the earlier day in the engine; the DB read for a refusal
+    must come before that, so a failed read changes nothing (no unsaved day-close rows)."""
+    order, _ = await svc.place(learner, limit_buy("c1", "TCS", 1, 3850.0))  # stays OPEN
+    clock.set(ist("2026-12-09 10:00"))
+    arm_db_read_failure(svc)
+    with pytest.raises(psycopg.OperationalError):
+        await svc.cancel(learner, str(uuid.uuid4()))
+    assert "2026-12-08" not in svc.exchange.state.closed_days
+    assert svc.exchange.state.orders[order["id"]].status == Status.OPEN
+    await refused(svc.cancel(learner, str(uuid.uuid4())), 404, "Order not found")
+    # the earlier day was closed and saved with that call: rows and engine agree
+    assert await one(conn, "select status from orders where id = %s", order["id"]) == "CANCELLED"

@@ -7,6 +7,7 @@ import logging
 
 from backend.db import store
 from backend.db.database import ConnectionDatabase
+from backend.exchange.exchange import SQUAREOFF_PREFIX
 from backend.feed import FeedLoop
 from backend.service import ExchangeService
 from engine.core import Bar
@@ -190,3 +191,81 @@ async def test_catching_up_waits_while_feed_disabled(svc, conn, clock, provider,
                             "feed_enabled")
     await feed.run_once()
     assert len(retries) == 1 and not again.catching_up
+
+
+async def test_failed_price_call_still_runs_timers_and_save(svc, clock, provider, monkeypatch):
+    on_time = spy(monkeypatch, svc, "on_time")
+    save = spy(monkeypatch, svc, "save_if_dirty")
+    set_fail(provider, True)
+    clock.advance(1)
+    try:
+        await FeedLoop(svc, provider, clock, 1.0).run_once()
+    except ConnectionError:
+        pass
+    else:
+        raise AssertionError("the price failure should be raised after the timers")
+    assert on_time == [()] and save == [()]
+
+
+async def test_mis_square_off_at_1510_through_the_feed(svc, conn, clock, provider, learner):
+    buy, _ = await svc.place(learner, limit_buy("c1", "TCS", 2, 3950.0))
+    clock.advance(1)
+    await svc.on_tick("TCS", 3900.0, clock.now())  # fills the buy
+    assert await one(conn, "select status from orders where id = %s", buy["id"]) == "FILLED"
+    feed = FeedLoop(svc, provider, clock, 1.0)
+    clock.set(ist("2026-12-08 15:09"))
+    await feed.run_once()
+    assert await one(conn, "select count(*) from orders where client_order_id like %s",
+                     SQUAREOFF_PREFIX + "%") == 0
+    set_ltp(provider, TCS=3920.0)
+    clock.set(ist("2026-12-08 15:10"))
+    await feed.run_once()  # the 15:10 step queues the system SELL ...
+    query = ("select side, status, qty from orders where user_id = %s"
+             " and client_order_id like %s")
+    cur = await conn.execute(query, [learner, SQUAREOFF_PREFIX + "%"])
+    assert await cur.fetchall() == [("SELL", "OPEN", 2)]
+    clock.advance(2)
+    await feed.run_once()  # ... and the next tick fills it
+    cur = await conn.execute(query, [learner, SQUAREOFF_PREFIX + "%"])
+    assert await cur.fetchall() == [("SELL", "FILLED", 2)]
+    assert await one(conn, "select count(*) from positions where user_id = %s", learner) == 0
+
+
+async def test_idle_steps_write_no_snapshot(svc, conn, clock, provider, admin, monkeypatch):
+    feed = FeedLoop(svc, provider, clock, 1.0)
+    clock.set(ist("2026-12-08 16:00"))
+    await feed.run_once()  # closes the day: a real change, saved
+    saves = spy(monkeypatch, store, "save")
+    for minutes in range(1, 120, 7):  # the evening: nothing changes
+        clock.set(ist("2026-12-08 16:00") + dt.timedelta(minutes=minutes))
+        await feed.run_once()
+    assert saves == []
+    # the feed switched off during a session: timers run, nothing changes, nothing is written
+    clock.set(ist("2026-12-09 09:20"))
+    await feed.run_once()  # the new day's first step
+    await svc.reconfigure(dataclasses.replace(svc.settings, feed_enabled=False), admin,
+                          "feed_enabled")
+    saves.clear()
+    for seconds in range(31, 400, 31):
+        clock.set(ist("2026-12-09 09:20") + dt.timedelta(seconds=seconds))
+        await feed.run_once()
+    assert saves == []
+    # a live tick in the session is a change: the next periodic save writes it
+    await svc.reconfigure(dataclasses.replace(svc.settings, feed_enabled=True), admin,
+                          "feed_enabled")
+    saves.clear()
+    clock.advance(31)
+    await feed.run_once()
+    assert len(saves) == 1
+
+
+async def test_catch_up_without_candles_completes_while_feed_off(svc, conn, clock, provider,
+                                                                hub, admin):
+    clock.set(secs("2026-12-08 10:30", 20))  # nothing open: catch-up needs no candles
+    again = await restart(conn, clock, provider, hub)
+    await again.reconfigure(dataclasses.replace(again.settings, feed_enabled=False), admin,
+                            "feed_enabled")
+    set_fail(provider, True)  # any provider call would fail
+    clock.set(secs("2026-12-08 10:31", 5))
+    await FeedLoop(again, provider, clock, 1.0).run_once()
+    assert not again.catching_up

@@ -186,11 +186,19 @@ class ExchangeService:
             self._dirty = False
         return events
 
-    async def _save_or_mark(self, changes: Changes) -> dict[str, list[dict]]:
+    async def _save_or_mark(self, changes: Changes, changed: bool) -> dict[str, list[dict]]:
+        """Save a call with rows now; otherwise mark the snapshot dirty only if the engine state
+        `changed`, so idle timers (nights, the feed off) never rewrite the snapshot."""
         if _has_rows(changes):
             return await self._save(changes)
-        self._dirty = True
+        if changed:
+            self._dirty = True
         return {}
+
+    def _day_marks(self) -> tuple:
+        """The parts of the state a call can change without producing rows."""
+        st = self._ex.state
+        return st.latest_day, len(st.squared_off_days), len(st.closed_days)
 
     async def _publish(self, events: dict[str, list[dict]]) -> None:
         if events:
@@ -268,9 +276,7 @@ class ExchangeService:
         now = self._clock.now()
         if now < self._live_from + CATCH_UP_DELAY:
             return False
-        latest = (now - CATCH_UP_DELAY).replace(second=0, microsecond=0)
-        if latest > self._live_from:
-            self._live_from = latest
+        self._live_from = self._gap_end_at(now)
         gap_start, gap_end = self._gap_start, self._live_from
         symbols = self._catch_up_symbols()  # nothing changes the engine while catching up
         bars: dict[str, list] = {}
@@ -303,6 +309,20 @@ class ExchangeService:
             self._catching_up = False
         await self._publish(events)
         return True
+
+    def _gap_end_at(self, now: dt.datetime) -> dt.datetime:
+        """live_from moved to the latest minute boundary at least CATCH_UP_DELAY old."""
+        latest = (now - CATCH_UP_DELAY).replace(second=0, microsecond=0)
+        return max(latest, self._live_from)
+
+    def catch_up_needs_provider(self) -> bool:
+        """True when a catch-up attempt now would call the provider: some symbol has an open
+        order or a position, and the gap holds a trading day. False when not catching up."""
+        if not self._catching_up:
+            return False
+        end = self._gap_end_at(self._clock.now())
+        return bool(self._catch_up_symbols()) and bool(
+            self._days(self._gap_start.date(), end.date()))
 
     async def _record_failed_catch_up(self, symbols: list[str], problem: str) -> None:
         """One outages row for the first failure only."""
@@ -400,13 +420,12 @@ class ExchangeService:
         await self._publish(events)
         return row, created
 
-    async def _change_refusal(self, user_id: str, order_id, note: str) -> Refused:
+    @staticmethod
+    def _change_refusal(user_id: str, note: str, stored: dict | None) -> Refused:
         if note == "Not your order":
             return Refused(404, "Order not found")
         if note == "Order not found":
-            async with self._db.connection() as conn:
-                row = await store.get_order(conn, order_id) if isinstance(order_id, str) else None
-            if row is not None and row["user_id"] == user_id:
+            if stored is not None and stored["user_id"] == user_id:
                 return Refused(409, "Order is not open")
             return Refused(404, "Order not found")
         return Refused(409, note)
@@ -414,13 +433,20 @@ class ExchangeService:
     async def _change(self, user_id: str, order_id, call: Callable[[], Changes]) -> dict:
         async with self._lock:
             self._guard()
+            # An order the engine no longer holds (pruned) is read from the database BEFORE the
+            # engine call, so a failed read changes nothing (the call may close earlier days).
+            stored = None
+            if isinstance(order_id, str) and order_id not in self._ex.state.orders:
+                async with self._db.connection() as conn:
+                    stored = await store.get_order(conn, order_id)
+            marks = self._day_marks()
             changes = self._engine(call)
             if changes.result is not None:
                 row, refusal = self._order_row(changes.result), None
             else:
                 row = None
-                refusal = await self._change_refusal(user_id, order_id, changes.notes[0])
-            events = await self._save_or_mark(changes)
+                refusal = self._change_refusal(user_id, changes.notes[0], stored)
+            events = await self._save_or_mark(changes, self._day_marks() != marks)
         await self._publish(events)
         if refusal is not None:
             raise refusal
@@ -446,10 +472,14 @@ class ExchangeService:
             self._last_tick_at = at
             self._tick_times.append(at)
             self._trim_counters()
+            marks = self._day_marks()
             changes = self._engine(lambda: self._ex.on_tick(PriceTick(symbol, ltp, at)))
             stored = self._ex.state.last_ticks.get(symbol)
             price = (stored.ltp, at) if stored is not None and stored.at == at else None
-            events = await self._save_or_mark(changes)
+            # A stored price counts as a change only in the session.
+            changed = (self._day_marks() != marks
+                       or (price is not None and self._session.is_open(at)))
+            events = await self._save_or_mark(changes, changed)
         if price is not None:
             await self._hub.publish_price(symbol, *price)
         await self._publish(events)
@@ -457,8 +487,9 @@ class ExchangeService:
     async def on_time(self) -> None:
         async with self._lock:
             self._guard()
+            marks = self._day_marks()
             changes = self._engine(lambda: self._ex.on_time(self._clock.now()))
-            events = await self._save_or_mark(changes)
+            events = await self._save_or_mark(changes, self._day_marks() != marks)
         await self._publish(events)
 
     async def save_if_dirty(self) -> None:

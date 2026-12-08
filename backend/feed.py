@@ -1,7 +1,8 @@
 """FeedLoop: drives ExchangeService from the price provider and the clock.
 
 Each step: while the service is catching up, only retry the catch-up (at most once a minute,
-and not while the feed is switched off: the provider's request budget is shared). Otherwise poll
+and, when it needs candles, not while the feed is switched off: the provider's request budget is
+shared; a catch-up that needs no provider call completes even with the feed off). Otherwise poll
 prices while the feed is on and the market open, run the timers, prune once a trading day after
 the close, and save a changed snapshot every 30 s. Prices only: there is no order path here.
 """
@@ -56,7 +57,7 @@ class FeedLoop:
 
     async def _retry(self, now: dt.datetime) -> None:
         service = self._service
-        if not service.settings.feed_enabled:
+        if not service.settings.feed_enabled and service.catch_up_needs_provider():
             return
         if self._last_retry_at is not None and now - self._last_retry_at < RETRY_EVERY:
             return
