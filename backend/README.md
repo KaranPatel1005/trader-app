@@ -28,7 +28,8 @@ Authentication:
   public keys (JWKS) and rejects any other kind.
 - URL configuration: **Site URL** is `WEB_ORIGIN`, and **Redirect URLs** include both
   `WEB_ORIGIN` and `{WEB_ORIGIN}/welcome` (for example `http://localhost:3000` and
-  `http://localhost:3000/welcome`).
+  `http://localhost:3000/welcome`). For the deployed site, `WEB_ORIGIN` is the Vercel address:
+  follow the deploy runbook in [`web/README.md`](../web/README.md) (steps 3 and 4).
 
 ## 3. Create the tables
 
@@ -46,7 +47,8 @@ uv run python -m backend.bootstrap_admin --email you@example.com --name "Your Na
 
 Prints a one-time sign-in link and the invite's expiry. The **link itself is valid for 24 hours**
 (the Supabase email link expiry above), not for the invite's 7 days, and it lands on
-`{WEB_ORIGIN}/welcome`, which arrives with the web app (Plan 4). So run bootstrap only when you
+`{WEB_ORIGIN}/welcome`, the web app's set-password page (deploy it first: see the runbook in
+[`web/README.md`](../web/README.md), step 5). So run bootstrap only when you
 are ready to open the link; if it lapses, or you ran it too early, run it again with `--again`
 to re-issue a fresh link for the same pending invite.
 
