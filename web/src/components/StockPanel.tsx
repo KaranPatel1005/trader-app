@@ -17,8 +17,9 @@ export default function StockPanel() {
           {price ? inr(price.ltp) : "-"}
         </span>
       </h2>
-      <PriceChart key={selected} symbol={selected} />
-      <OrderForm key={selected} symbol={selected} />
+      {/* Sibling keys must differ: both remount when the symbol changes. */}
+      <PriceChart key={`chart-${selected}`} symbol={selected} />
+      <OrderForm key={`form-${selected}`} symbol={selected} />
     </section>
   );
 }
