@@ -5,3 +5,8 @@ __pycache__/
 .DS_Store
 .superpowers/
 *.creds
+web/.next
+web/node_modules
+web/.env*.local
+web/test-results
+web/playwright-report
