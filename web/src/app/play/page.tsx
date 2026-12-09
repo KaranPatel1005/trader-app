@@ -1,21 +1,49 @@
 "use client";
 
+import { useState } from "react";
 import AppShell from "@/components/AppShell";
 import MarketBanner from "@/components/MarketBanner";
+import HoldingsTab from "@/components/HoldingsTab";
+import OrdersTab from "@/components/OrdersTab";
+import PositionsTab from "@/components/PositionsTab";
 import StockPanel from "@/components/StockPanel";
+import WalletHeader from "@/components/WalletHeader";
 import Watchlist from "@/components/Watchlist";
 import { RequireStep } from "@/lib/session";
 import { PlaygroundProvider, usePlayground } from "@/lib/store";
 
+const TABS = ["Watchlist", "Positions", "Orders", "Holdings"] as const;
+type Tab = (typeof TABS)[number];
+
 function Play() {
   const { market, liveState } = usePlayground();
+  const [tab, setTab] = useState<Tab>("Watchlist");
   return (
     <main>
       <h1 style={{ fontSize: "1.4rem", margin: "0 0 0.5rem" }}>Play</h1>
       <MarketBanner market={market} liveState={liveState} />
+      <WalletHeader />
       <div style={{ display: "flex", flexWrap: "wrap", gap: "1rem", alignItems: "flex-start" }}>
         <div style={{ flex: "1 1 280px", minWidth: 0 }}>
-          <Watchlist />
+          <div role="tablist" style={{ display: "flex", gap: "0.4rem", marginBottom: "0.5rem", flexWrap: "wrap" }}>
+            {TABS.map((t) => (
+              <button
+                key={t}
+                role="tab"
+                type="button"
+                aria-selected={tab === t}
+                data-tour={t === "Positions" ? "positions-tab" : undefined}
+                onClick={() => setTab(t)}
+                style={{ fontWeight: tab === t ? 700 : 400 }}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+          {tab === "Watchlist" && <Watchlist />}
+          {tab === "Positions" && <PositionsTab />}
+          {tab === "Orders" && <OrdersTab />}
+          {tab === "Holdings" && <HoldingsTab />}
         </div>
         <div style={{ flex: "2 1 340px", minWidth: 0 }}>
           <StockPanel />
