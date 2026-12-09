@@ -4,33 +4,74 @@ import { useState, type FormEvent } from "react";
 import { ApiError, admin } from "@/lib/api";
 import type { CorporateActionRequest } from "@/lib/types";
 
+function gcd(a: number, b: number): number {
+  return b === 0 ? a : gcd(b, a % b);
+}
+
+/** How the price moves when every lot is multiplied by num/den shares (price * den/num). */
+function priceMove(num: number, den: number): string {
+  const g = gcd(num, den);
+  const n = num / g;
+  const d = den / g;
+  if (d === 1) return `divided by ${n}`;
+  if (n === 1) return `multiplied by ${d}`;
+  return `multiplied by ${d}/${n}`;
+}
+
+const plural = (n: number) => (n === 1 ? "share" : "shares");
+
+function describe(kind: "split" | "bonus", symbol: string, a: number, b: number, num: number, den: number): string {
+  const head = `Apply a ${kind} to ${symbol} for every user? `;
+  const move = `the price is ${priceMove(num, den)}.`;
+  if (kind === "split") {
+    return `${head}Every ${b} ${plural(b)} ${b === 1 ? "becomes" : "become"} ${a} and ${move}`;
+  }
+  // bonus: a = free shares, b = shares held
+  return `${head}Every ${b} ${plural(b)} held gets ${a} free ${plural(a)}, so holdings become ${num} for every ${den} and ${move}`;
+}
+
+type Pending = { request: CorporateActionRequest; text: string };
+
 export default function CorporateActionsPage() {
   const [symbol, setSymbol] = useState("");
   const [kind, setKind] = useState<"split" | "bonus">("split");
-  const [num, setNum] = useState("");
-  const [den, setDen] = useState("");
+  const [first, setFirst] = useState(""); // split: shares before; bonus: shares held
+  const [second, setSecond] = useState(""); // split: shares after; bonus: free shares
   const [exDate, setExDate] = useState("");
-  const [pending, setPending] = useState<CorporateActionRequest | null>(null);
+  const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
 
+  function whole(text: string): number | null {
+    const n = Number(text);
+    return text.trim() !== "" && Number.isInteger(n) && n >= 1 ? n : null;
+  }
+
   function review(e: FormEvent) {
     e.preventDefault();
     setDone(null);
-    const n = Number(num);
-    const d = Number(den);
     const sym = symbol.trim().toUpperCase();
-    if (!sym || !Number.isInteger(n) || !Number.isInteger(d) || num.trim() === "" || den.trim() === "") {
-      setError("Enter a symbol and a ratio of two whole numbers.");
-      return;
-    }
-    if (!exDate) {
-      setError("Pick the ex-date.");
-      return;
+    const f = whole(first);
+    const s = whole(second);
+    if (!sym) return setError("Enter a symbol.");
+    if (f === null || s === null) return setError("Enter whole numbers of 1 or more.");
+    if (!exDate) return setError("Pick the ex-date.");
+    let num: number;
+    let den: number;
+    if (kind === "split") {
+      if (f === s) return setError("The share counts before and after must differ.");
+      num = s; // shares after
+      den = f; // shares before
+    } else {
+      num = f + s; // held + bonus
+      den = f;
     }
     setError(null);
-    setPending({ symbol: sym, kind, ratio_num: n, ratio_den: d, ex_date: exDate });
+    setPending({
+      request: { symbol: sym, kind, ratio_num: num, ratio_den: den, ex_date: exDate },
+      text: describe(kind, sym, s, f, num, den),
+    });
   }
 
   async function confirm() {
@@ -38,8 +79,12 @@ export default function CorporateActionsPage() {
     setBusy(true);
     setError(null);
     try {
-      await admin.corporateAction(pending);
-      setDone(`Applied a ${pending.ratio_num}:${pending.ratio_den} ${pending.kind} to ${pending.symbol}.`);
+      const res = await admin.corporateAction(pending.request);
+      const n =
+        res !== null && typeof res === "object" && "holdings_changed" in res
+          ? Number((res as { holdings_changed: unknown }).holdings_changed)
+          : null;
+      setDone(n === null || !Number.isFinite(n) ? "Applied." : `Applied. ${n} ${n === 1 ? "holding" : "holdings"} changed.`);
       setPending(null);
     } catch (e) {
       setError(e instanceof ApiError ? e.detail : "Could not apply that. Check before trying again.");
@@ -48,12 +93,13 @@ export default function CorporateActionsPage() {
     }
   }
 
+  const split = kind === "split";
   return (
     <main>
       <h1>Corporate actions</h1>
       {pending ? (
         <section aria-label="Confirm corporate action">
-          <p>{`Apply a ${pending.ratio_num}:${pending.ratio_den} ${pending.kind} to ${pending.symbol} for every user?`}</p>
+          <p>{pending.text}</p>
           <button type="button" disabled={busy} onClick={() => void confirm()}>
             Confirm
           </button>{" "}
@@ -78,13 +124,30 @@ export default function CorporateActionsPage() {
             </label>
           </p>
           <p>
-            <label>
-              Ratio numerator <input value={num} onChange={(e) => setNum(e.target.value)} />
-            </label>
-            {" : "}
-            <label>
-              Ratio denominator <input value={den} onChange={(e) => setDen(e.target.value)} />
-            </label>
+            {split ? (
+              <>
+                Every{" "}
+                <label>
+                  <input aria-label="Shares before" value={first} onChange={(e) => setFirst(e.target.value)} />
+                </label>{" "}
+                share(s) become{" "}
+                <label>
+                  <input aria-label="Shares after" value={second} onChange={(e) => setSecond(e.target.value)} />
+                </label>{" "}
+                shares
+              </>
+            ) : (
+              <>
+                <label>
+                  <input aria-label="Bonus shares" value={second} onChange={(e) => setSecond(e.target.value)} />
+                </label>{" "}
+                free share(s) for every{" "}
+                <label>
+                  <input aria-label="Shares held" value={first} onChange={(e) => setFirst(e.target.value)} />
+                </label>{" "}
+                held
+              </>
+            )}
           </p>
           <p>
             <label>
