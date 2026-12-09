@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import "driver.js/dist/driver.css";
 import AppShell from "@/components/AppShell";
 import MarketBanner from "@/components/MarketBanner";
@@ -22,12 +22,16 @@ function Play() {
   const { market, liveState, wallet } = usePlayground();
   const [tab, setTab] = useState<Tab>("Watchlist");
   const router = useRouter();
+  // Help → Replay pushes /play?tour=1; on /play that does not remount Play, so the query is
+  // a dependency of the effect below.
+  const wantsTour = useSearchParams().get("tour") === "1";
+  const offered = useRef(false); // the first-visit tour is offered once per mount
   const ready = wallet !== null;
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || (!wantsTour && offered.current)) return;
     // Wait a beat so the watchlist and stock panel are in the DOM.
     const id = window.setTimeout(() => {
-      const wantsTour = new URLSearchParams(window.location.search).get("tour") === "1";
+      offered.current = true;
       if (wantsTour) {
         startTour();
         router.replace("/play");
@@ -36,7 +40,7 @@ function Play() {
       }
     }, 300);
     return () => window.clearTimeout(id);
-  }, [ready, router]);
+  }, [ready, wantsTour, router]);
   return (
     <main>
       <h1 style={{ fontSize: "1.4rem", margin: "0 0 0.5rem" }}>Play</h1>
@@ -77,7 +81,10 @@ export default function PlayPage() {
     <RequireStep>
       <PlaygroundProvider>
         <AppShell>
-          <Play />
+          {/* useSearchParams needs a Suspense boundary for the static build. */}
+          <Suspense fallback={null}>
+            <Play />
+          </Suspense>
         </AppShell>
       </PlaygroundProvider>
     </RequireStep>

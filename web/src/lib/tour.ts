@@ -13,7 +13,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     element: '[data-tour="stock"]',
     title: "The stock panel",
-    text: "Here you see the chart, the latest price and the order book for the stock you picked.",
+    text: "Here you see the chart, the latest price and the order form for the stock you picked.",
   },
   {
     element: '[data-tour="order-form"]',

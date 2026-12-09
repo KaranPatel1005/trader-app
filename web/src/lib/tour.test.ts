@@ -29,6 +29,14 @@ afterEach(() => {
 });
 
 describe("tour", () => {
+  it("promises only what the stock panel has (no order book in phase 1)", () => {
+    const text = TOUR_STEPS.map((s) => s.text).join(" ");
+    expect(text).not.toMatch(/order book/i);
+    expect(TOUR_STEPS[1].text).toBe(
+      "Here you see the chart, the latest price and the order form for the stock you picked.",
+    );
+  });
+
   it("has the steps in order, each targeting a data-tour attribute", () => {
     expect(TOUR_STEPS.map((s) => s.element)).toEqual(
       ["watchlist", "stock", "order-form", "order-type", "positions-tab", "wallet-header"].map(
