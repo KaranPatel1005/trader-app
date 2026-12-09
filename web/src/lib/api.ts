@@ -33,6 +33,14 @@ import type {
 export const OFFLINE_COPY = "Practice exchange offline. Lessons still work.";
 export const INVALID_COPY = "Something was not valid. Check the form.";
 const NOT_SIGNED_IN = "Not signed in";
+
+/** 403 details (and WS 4403 reasons) that mean the account itself is blocked. Any other 403,
+ * e.g. "Admins only", is a plain refusal. */
+export const ACCOUNT_BLOCKED_REASONS: readonly string[] = [
+  "Account disabled",
+  "Account not set up",
+  "Account removed",
+];
 const FAILED_COPY = "The practice exchange could not answer. Try again.";
 
 export class ApiError extends Error {
@@ -158,21 +166,33 @@ function detailOf(data: unknown): string | null {
 }
 
 /** One attempt, plus the single re-read-and-retry when the exchange cannot be reached. */
-async function send(path: string, method: string, body: string | undefined): Promise<Answer> {
+async function send(
+  path: string,
+  method: string,
+  body: string | undefined,
+  retryOnNetworkError: boolean,
+): Promise<Answer> {
   for (let attempt = 0; attempt < 2; attempt++) {
+    let reached = false; // fetch was called, so the request may have reached the backend
     try {
       const base = attempt === 0 ? await getBackendUrl() : await refreshBackendUrl();
       const token = await accessToken();
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
       if (body !== undefined) headers["Content-Type"] = "application/json";
+      reached = true;
       const res = await fetch(base + path, { method, headers, body, credentials: "omit" });
       const data = parse(await res.text());
       if ([502, 503, 504].includes(res.status) && data === undefined) continue;
       setOffline(false);
       return { status: res.status, data, token };
     } catch {
-      // Network failure (TypeError), a body cut short, or no published address: retry once.
+      // Network failure (TypeError), a body cut short, or no published address: retry once,
+      // unless the call is not safe to repeat and may already have reached the backend.
+      if (reached && !retryOnNetworkError) {
+        if (attempt === 0) await refreshBackendUrl().catch(() => undefined);
+        break;
+      }
     }
   }
   setOffline(true);
@@ -181,14 +201,18 @@ async function send(path: string, method: string, body: string | undefined): Pro
 
 export async function apiFetch<T>(
   path: string,
-  init: { method?: string; body?: unknown } = {},
+  init: { method?: string; body?: unknown; retryOnNetworkError?: boolean } = {},
 ): Promise<T> {
   // Serialised once: the offline and 401 retries send exactly the same bytes, so an
   // order's client_order_id stays the same and the backend can dedupe it.
   const body = init.body === undefined ? undefined : JSON.stringify(init.body);
   const method = init.method ?? (body === undefined ? "GET" : "POST");
+  // False for calls that must not run twice (wallet resets, invites, corporate actions): a
+  // network error then fails offline without re-sending. A 502/503/504 with no JSON body
+  // still retries: that request never reached the backend.
+  const retry = init.retryOnNetworkError ?? true;
 
-  let answer = await send(path, method, body);
+  let answer = await send(path, method, body, retry);
   if (answer.status === 401) {
     // If another call already refreshed the session since this one was sent, just retry.
     const current = await accessToken();
@@ -197,7 +221,7 @@ export async function apiFetch<T>(
       await signOutToLogin();
       throw new ApiError(401, detailOf(answer.data) ?? NOT_SIGNED_IN);
     }
-    answer = await send(path, method, body);
+    answer = await send(path, method, body, retry);
     if (answer.status === 401) {
       await signOutToLogin();
       throw new ApiError(401, detailOf(answer.data) ?? NOT_SIGNED_IN);
@@ -208,7 +232,7 @@ export async function apiFetch<T>(
   if (status >= 200 && status < 300) return data as T;
   const detail = detailOf(data);
   if (status === 403) {
-    await onAccountBlocked(detail ?? "");
+    if (detail !== null && ACCOUNT_BLOCKED_REASONS.includes(detail)) await onAccountBlocked(detail);
     throw new ApiError(403, detail ?? FAILED_COPY);
   }
   if (detail) throw new ApiError(status, detail);
@@ -222,9 +246,13 @@ const seg = encodeURIComponent;
 export const me = () => apiFetch<Me>("/me");
 export const acceptDisclaimer = () => apiFetch<Profile>("/me/disclaimer", { method: "POST" });
 export const openWallet = (amount: number) =>
-  apiFetch<Wallet>("/wallet", { method: "POST", body: { amount } });
+  apiFetch<Wallet>("/wallet", { method: "POST", body: { amount }, retryOnNetworkError: false });
 export const resetWallet = (amount: number) =>
-  apiFetch<Wallet>("/wallet/reset", { method: "POST", body: { amount } });
+  apiFetch<Wallet>("/wallet/reset", {
+    method: "POST",
+    body: { amount },
+    retryOnNetworkError: false,
+  });
 
 export const placeOrder = (req: OrderRequest) =>
   apiFetch<Order>("/orders", { method: "POST", body: req });
@@ -256,15 +284,20 @@ export const admin = {
     apiFetch<Wallet>(`/admin/users/${seg(id)}/wallet/reset`, {
       method: "POST",
       body: { amount },
+      retryOnNetworkError: false,
     }),
   invites: () => apiFetch<Invite[]>("/admin/invites"),
   createInvite: (name: string, email: string) =>
     apiFetch<{ invite: Invite; link: string }>("/admin/invites", {
       method: "POST",
       body: { name, email },
+      retryOnNetworkError: false,
     }),
   freshLink: (id: string) =>
-    apiFetch<{ link: string }>(`/admin/invites/${seg(id)}/link`, { method: "POST" }),
+    apiFetch<{ link: string }>(`/admin/invites/${seg(id)}/link`, {
+      method: "POST",
+      retryOnNetworkError: false,
+    }),
   revokeInvite: (id: string) =>
     apiFetch<Invite>(`/admin/invites/${seg(id)}`, { method: "DELETE" }),
   settings: () => apiFetch<Record<string, unknown>>("/admin/settings"),
@@ -279,5 +312,9 @@ export const admin = {
   audit: (limit = 100) => apiFetch<AuditRow[]>(`/admin/audit?limit=${seg(String(limit))}`),
   outages: (limit = 50) => apiFetch<Outage[]>(`/admin/outages?limit=${seg(String(limit))}`),
   corporateAction: (body: CorporateActionRequest) =>
-    apiFetch<unknown>("/admin/corporate-actions", { method: "POST", body }),
+    apiFetch<unknown>("/admin/corporate-actions", {
+      method: "POST",
+      body,
+      retryOnNetworkError: false,
+    }),
 };

@@ -11,12 +11,15 @@ vi.mock("@/lib/supabase", async () => {
 
 import { supabase } from "@/lib/supabase";
 import {
+  ACCOUNT_BLOCKED_REASONS,
   ApiError,
+  admin,
   apiFetch,
   connection,
   navigation,
   placeOrder,
   resetApiStateForTests,
+  resetWallet,
   savedDay,
 } from "./api";
 import { resetEndpointForTests } from "./endpoint";
@@ -229,5 +232,77 @@ describe("apiFetch", () => {
     fetchMock.mockResolvedValueOnce(json(200, []));
     await savedDay("M&M", "2026-12-08");
     expect(fetchMock.mock.calls[0][0]).toBe("https://api-1.test/days/M%26M/2026-12-08");
+  });
+  it("a 403 that is not an account block is a plain refusal", async () => {
+    fetchMock.mockImplementation(async () => json(403, { detail: "Admins only" }));
+    const e = await caught(admin.users());
+    expect(e.status).toBe(403);
+    expect(e.detail).toBe("Admins only");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sb.auth.refreshSession).not.toHaveBeenCalled();
+    expect(sb.auth.signOut).not.toHaveBeenCalled();
+    expect(go).not.toHaveBeenCalled();
+  });
+
+  it("an 'Account removed' 403 still signs out with the reason", async () => {
+    expect(ACCOUNT_BLOCKED_REASONS).toEqual([
+      "Account disabled",
+      "Account not set up",
+      "Account removed",
+    ]);
+    fetchMock.mockImplementation(async () => json(403, { detail: "Account removed" }));
+    const e = await caught(apiFetch("/me"));
+    expect(e.detail).toBe("Account removed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sb.auth.signOut).toHaveBeenCalledTimes(1);
+    expect(go).toHaveBeenCalledWith("/login?reason=Account%20removed");
+  });
+
+  it("resetWallet is not re-sent after a network error", async () => {
+    sb.reset({ access_token: "tok-1" }, ["https://old.test", "https://new.test"]);
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
+    const e = await caught(resetWallet(100000));
+    expect(e.status).toBe(0);
+    expect(e.detail).toBe(OFFLINE);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sb.from).toHaveBeenCalledTimes(2); // the address was re-read for the next call
+    expect(connection.offline).toBe(true);
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(json(200, { profile: {} }));
+    await apiFetch("/me");
+    expect(fetchMock.mock.calls[0][0]).toBe("https://new.test/me");
+  });
+
+  it("resetWallet is retried once after a 502 with no JSON body", async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response("<html>Bad gateway</html>", { status: 502 }))
+      .mockResolvedValueOnce(json(200, { id: "w2", cash: 100000, blocked_cash: 0 }));
+    expect(await resetWallet(100000)).toEqual({ id: "w2", cash: 100000, blocked_cash: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((fetchMock.mock.calls[1][1] as RequestInit).body).toBe('{"amount":100000}');
+  });
+
+  it("admin calls that must not run twice are not re-sent after a network error", async () => {
+    const calls: Array<() => Promise<unknown>> = [
+      () => admin.resetUserWallet("u1", 50000),
+      () => admin.createInvite("Asha", "asha@example.test"),
+      () => admin.freshLink("i1"),
+      () =>
+        admin.corporateAction({
+          symbol: "TCS",
+          kind: "split",
+          ratio_num: 2,
+          ratio_den: 1,
+          ex_date: "2026-12-10",
+        }),
+    ];
+    for (const call of calls) {
+      fetchMock.mockReset();
+      fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
+      const e = await caught(call());
+      expect(e.status).toBe(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
   });
 });
