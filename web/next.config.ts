@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { NextConfig } from "next";
 
 const isDev = process.env.NODE_ENV !== "production";
@@ -46,6 +47,8 @@ const nextConfig: NextConfig = {
   // The end-to-end tests run a second `next dev` (with no NEXT_PUBLIC_BACKEND_URL) beside the
   // first; Next allows one dev server per build folder, so that one gets its own. Unset: .next.
   distDir: process.env.NEXT_DIST_DIR || ".next",
+  // web/ is the app root (its package-lock.json); a stray lockfile in a parent folder is not.
+  turbopack: { root: path.join(__dirname) },
   async headers() {
     return [
       {
