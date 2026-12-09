@@ -1,6 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import "driver.js/dist/driver.css";
 import AppShell from "@/components/AppShell";
 import MarketBanner from "@/components/MarketBanner";
 import HoldingsTab from "@/components/HoldingsTab";
@@ -9,6 +11,7 @@ import PositionsTab from "@/components/PositionsTab";
 import StockPanel from "@/components/StockPanel";
 import WalletHeader from "@/components/WalletHeader";
 import Watchlist from "@/components/Watchlist";
+import { maybeStartTour, startTour } from "@/lib/tour";
 import { RequireStep } from "@/lib/session";
 import { PlaygroundProvider, usePlayground } from "@/lib/store";
 
@@ -16,8 +19,24 @@ const TABS = ["Watchlist", "Positions", "Orders", "Holdings"] as const;
 type Tab = (typeof TABS)[number];
 
 function Play() {
-  const { market, liveState } = usePlayground();
+  const { market, liveState, wallet } = usePlayground();
   const [tab, setTab] = useState<Tab>("Watchlist");
+  const router = useRouter();
+  const ready = wallet !== null;
+  useEffect(() => {
+    if (!ready) return;
+    // Wait a beat so the watchlist and stock panel are in the DOM.
+    const id = window.setTimeout(() => {
+      const wantsTour = new URLSearchParams(window.location.search).get("tour") === "1";
+      if (wantsTour) {
+        startTour();
+        router.replace("/play");
+      } else {
+        maybeStartTour();
+      }
+    }, 300);
+    return () => window.clearTimeout(id);
+  }, [ready, router]);
   return (
     <main>
       <h1 style={{ fontSize: "1.4rem", margin: "0 0 0.5rem" }}>Play</h1>

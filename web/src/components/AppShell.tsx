@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import type { ReactNode } from "react";
+import HelpMenu from "@/components/HelpMenu";
 import { useMe } from "@/lib/session";
 
 const LINKS: [string, string][] = [
@@ -13,7 +14,7 @@ const LINKS: [string, string][] = [
 ];
 
 /** The frame for signed-in pages. `help` is the slot Task 10 fills with the Help menu. */
-export default function AppShell({ children, help }: { children: ReactNode; help?: ReactNode }) {
+export default function AppShell({ children, help = <HelpMenu /> }: { children: ReactNode; help?: ReactNode }) {
   const { me } = useMe();
   const isAdmin = me?.profile.role === "super_admin";
   return (
