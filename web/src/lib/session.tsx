@@ -68,6 +68,37 @@ function cacheMe(me: Me): void {
   }
 }
 
+/** Forget every saved account in this tab, so the next person on this device sees none. */
+function clearCachedMe(): void {
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i);
+      if (key?.startsWith(ME_KEY)) sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Storage blocked: nothing was saved.
+  }
+}
+
+/**
+ * Sign out and go to the login page, also when the network is down: try everywhere first,
+ * and if that fails, drop the session on this device ('local' needs no network).
+ */
+export async function signOutHere(go: (url: string) => void): Promise<void> {
+  try {
+    const { error } = await supabase.auth.signOut();
+    if (error) throw error;
+  } catch {
+    try {
+      await supabase.auth.signOut({ scope: "local" });
+    } catch {
+      // Signed out locally or not, the login page is where to go.
+    }
+  }
+  clearCachedMe();
+  go("/login");
+}
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
@@ -200,14 +231,20 @@ export function RequireStep({
 
   if (!ready || redirect) {
     if (session && meError && me === null) {
-      // No copy of the account to show: keep the nav (Trades, Profile and Sign out) reachable.
+      // No copy of the account to show: keep the nav and offer Sign out right here, since
+      // Profile (where Sign out lives) is behind this same gate.
       return (
         <AppShell>
           <main>
             <p role="alert">{meError}</p>
-            <button type="button" onClick={() => void reload()}>
-              Try again
-            </button>
+            <div style={{ display: "flex", gap: "0.5rem" }}>
+              <button type="button" onClick={() => void reload()}>
+                Try again
+              </button>
+              <button type="button" onClick={() => void signOutHere((url) => router.replace(url))}>
+                Sign out
+              </button>
+            </div>
           </main>
         </AppShell>
       );

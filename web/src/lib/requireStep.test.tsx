@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 afterEach(cleanup);
 
@@ -7,14 +7,17 @@ const h = vi.hoisted(() => ({
   session: null as { access_token: string; user: { id: string } } | null,
   me: vi.fn(),
   listeners: new Set<(offline: boolean) => void>(),
+  replace: vi.fn(),
+  signOut: vi.fn(),
 }));
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn(), push: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: h.replace, push: vi.fn() }) }));
 vi.mock("@/lib/supabase", () => ({
   supabase: {
     auth: {
       getSession: vi.fn(async () => ({ data: { session: h.session }, error: null })),
       onAuthStateChange: vi.fn(() => ({ data: { subscription: { unsubscribe: vi.fn() } } })),
+      signOut: h.signOut,
     },
   },
 }));
@@ -75,6 +78,9 @@ beforeEach(() => {
   h.session = { access_token: "t", user: { id: "u1" } };
   h.me.mockReset();
   h.listeners.clear();
+  h.replace.mockReset();
+  h.signOut.mockReset();
+  h.signOut.mockResolvedValue({ error: null });
   sessionStorage.clear();
 });
 
@@ -106,5 +112,27 @@ describe("RequireStep with the practice exchange offline", () => {
     expect(await screen.findByText("Trade history here")).toBeInTheDocument();
     expect(screen.queryByText(OFFLINE)).toBeNull();
     await waitFor(() => expect(JSON.parse(sessionStorage.getItem("tp.me.u1") ?? "null")).toEqual(ME));
+  });
+
+  it("without a saved account, offers Sign out: drops the session here and goes to login", async () => {
+    sessionStorage.setItem("tp.me.other", JSON.stringify(ME));
+    // Offline, the everywhere sign-out fails; the local one still clears this device.
+    h.signOut.mockImplementation(async (opts?: { scope?: string }) =>
+      opts?.scope === "local" ? { error: null } : { error: new Error("Failed to fetch") },
+    );
+    h.me.mockRejectedValue(new ApiError(0, OFFLINE));
+    page();
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(h.replace).toHaveBeenCalledWith("/login"));
+    expect(h.signOut).toHaveBeenCalledWith({ scope: "local" });
+    expect(sessionStorage.getItem("tp.me.other")).toBeNull();
+  });
+
+  it("Sign out still reaches login when supabase throws", async () => {
+    h.signOut.mockRejectedValue(new TypeError("Failed to fetch"));
+    h.me.mockRejectedValue(new ApiError(0, OFFLINE));
+    page();
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(h.replace).toHaveBeenCalledWith("/login"));
   });
 });

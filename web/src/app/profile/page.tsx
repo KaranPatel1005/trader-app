@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import AppShell from "@/components/AppShell";
 import { validateNewPassword } from "@/lib/password";
-import { RequireStep, useMe } from "@/lib/session";
+import { RequireStep, signOutHere, useMe } from "@/lib/session";
 import { supabase } from "@/lib/supabase";
 
 function Profile() {
@@ -42,9 +42,8 @@ function Profile() {
     }
   }
 
-  async function signOut() {
-    await supabase.auth.signOut();
-    router.replace("/login");
+  function signOut() {
+    void signOutHere((url) => router.replace(url));
   }
 
   return (
@@ -86,7 +85,7 @@ function Profile() {
         </button>
       </form>
       <p style={{ marginTop: "2rem" }}>
-        <button type="button" onClick={() => void signOut()} style={{ padding: "0.6rem 1rem" }}>
+        <button type="button" onClick={signOut} style={{ padding: "0.6rem 1rem" }}>
           Sign out
         </button>
       </p>
