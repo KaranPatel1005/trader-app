@@ -96,6 +96,23 @@ describe("OrderForm", () => {
     expect(ids[2]).not.toBe(ids[1]);
   });
 
+  it("a symbol switch does not reuse the id or the old outcome", async () => {
+    placeOrder.mockRejectedValue(new ApiError(0, "offline"));
+    const key = (sym: string) => <OrderForm key={sym} symbol={sym} />;
+    const { rerender } = render(key("AAA"));
+    const user = setup();
+    await user.click(screen.getByRole("button", { name: "Place practice order" }));
+    await flush();
+    expect(screen.getByText("offline")).toBeInTheDocument();
+    rerender(key("BBB"));
+    expect(screen.queryByText("offline")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Place practice order" }));
+    await flush();
+    const [a, b] = placeOrder.mock.calls.map((c) => c[0] as { client_order_id: string; symbol: string });
+    expect(b.symbol).toBe("BBB");
+    expect(b.client_order_id).not.toBe(a.client_order_id);
+  });
+
   it("refusal detail shown", async () => {
     placeOrder.mockRejectedValue(new ApiError(409, "Market closed"));
     render(<OrderForm symbol="TCS" />);

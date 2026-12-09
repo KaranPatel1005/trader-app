@@ -28,6 +28,9 @@ describe("validate", () => {
     expect(validate({ ...base, type: "LIMIT", limit: "100.03" })).toBe(
       "Price must be a multiple of ₹0.05",
     );
+    expect(validate({ ...base, type: "LIMIT", limit: "100.051" })).toBe(
+      "Price must be a multiple of ₹0.05",
+    );
     expect(validate({ ...base, type: "LIMIT", limit: "100.05" })).toBeNull();
     expect(validate({ ...base, type: "LIMIT", limit: "0" })).toBe("Price must be greater than 0");
   });

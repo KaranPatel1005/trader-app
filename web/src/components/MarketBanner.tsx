@@ -13,7 +13,7 @@ export default function MarketBanner({
   market,
   liveState,
 }: {
-  market: MarketState;
+  market: MarketState | null;
   liveState: LiveState;
 }) {
   const apiOffline = useSyncExternalStore(
@@ -28,6 +28,7 @@ export default function MarketBanner({
       </p>
     );
   }
+  if (!market) return null; // nothing is known until the first market answer
   if (!market.open) {
     return (
       <p role="status" style={bar}>

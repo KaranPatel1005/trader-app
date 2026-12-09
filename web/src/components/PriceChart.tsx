@@ -24,6 +24,8 @@ export default function PriceChart({ symbol }: { symbol: string }) {
   const host = useRef<HTMLDivElement>(null);
   const series = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const bar = useRef<CandlestickData | null>(null);
+  const loaded = useRef(false);
+  const liveBar = useRef<CandlestickData | null>(null); // the current minute built from ticks
 
   // The chart itself: created here only (never during render), disposed on symbol change or unmount.
   useEffect(() => {
@@ -39,6 +41,8 @@ export default function PriceChart({ symbol }: { symbol: string }) {
     const s = chart.addSeries(CandlestickSeries);
     series.current = s;
     bar.current = null;
+    liveBar.current = null;
+    loaded.current = false;
     fetchCandles(symbol).then(
       (list) => {
         if (disposed) return;
@@ -50,7 +54,20 @@ export default function PriceChart({ symbol }: { symbol: string }) {
           close: c.c,
         }));
         s.setData(data);
+        loaded.current = true;
         bar.current = data.at(-1) ?? null;
+        // A live tick that arrived before the history is put back in (merged into the same minute).
+        const live = liveBar.current;
+        const hist = bar.current;
+        if (live && (!hist || (live.time as number) >= (hist.time as number))) {
+          const merged: CandlestickData =
+            hist && hist.time === live.time
+              ? { ...hist, high: Math.max(hist.high, live.high), low: Math.min(hist.low, live.low), close: live.close }
+              : live;
+          bar.current = merged;
+          liveBar.current = merged;
+          s.update(merged);
+        }
         chart.timeScale().fitContent();
       },
       () => undefined, // the offline banner reports it
@@ -68,8 +85,8 @@ export default function PriceChart({ symbol }: { symbol: string }) {
   const at = price?.at;
   useEffect(() => {
     const s = series.current;
-    const last = bar.current;
-    if (!s || ltp === undefined) return;
+    const last = loaded.current ? bar.current : liveBar.current;
+    if (ltp === undefined) return;
     const time = chartTime(at ? Date.parse(at) : Date.now());
     let next: CandlestickData;
     if (last && last.time === time) {
@@ -79,8 +96,11 @@ export default function PriceChart({ symbol }: { symbol: string }) {
     } else {
       return; // an older tick
     }
-    bar.current = next;
-    s.update(next);
+    liveBar.current = next;
+    if (s && loaded.current) {
+      bar.current = next;
+      s.update(next);
+    }
   }, [ltp, at]);
 
   return (

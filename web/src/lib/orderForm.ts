@@ -13,7 +13,7 @@ export const usesLimit = (t: OrderType): boolean => t === "LIMIT" || t === "SL";
 export const usesTrigger = (t: OrderType): boolean => t === "SL" || t === "SL-M";
 
 function tickOk(p: number): boolean {
-  return Math.round(p * 100) % 5 === 0;
+  return Math.abs(p * 100 - Math.round(p * 100)) <= 1e-6 && Math.round(p * 100) % 5 === 0;
 }
 
 /** The first problem with the form, or null when it can be sent. */

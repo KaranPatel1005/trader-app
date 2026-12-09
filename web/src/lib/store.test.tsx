@@ -108,7 +108,7 @@ describe("PlaygroundProvider", () => {
     expect(ctx.wallet?.cash).toBe(100000);
     expect(ctx.orders[0].qty).toBe(1);
     expect(ctx.prices.TCS.ltp).toBe(100);
-    expect(ctx.market.open).toBe(true);
+    expect(ctx.market?.open).toBe(true);
     expect(ctx.liveState).toBe("ready");
   });
 
@@ -170,7 +170,7 @@ describe("PlaygroundProvider", () => {
     await act(async () => {
       s.emitMessage({ type: "feed", delayed: true });
     });
-    expect(ctx.market.delayed).toBe(true);
+    expect(ctx.market?.delayed).toBe(true);
   });
 
   it("keeps an order event that arrives before the first load commits", async () => {

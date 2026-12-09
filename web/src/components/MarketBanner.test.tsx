@@ -30,6 +30,14 @@ describe("MarketBanner", () => {
     render(<MarketBanner market={{ open: true, next_open: null, delayed: true }} liveState="ready" />);
     expect(screen.getByText("Prices delayed")).toBeInTheDocument();
   });
+  it("shows nothing before market data has loaded", () => {
+    const { container } = render(<MarketBanner market={null} liveState="ready" />);
+    expect(container).toBeEmptyDOMElement();
+  });
+  it("offline still shows before market data has loaded", () => {
+    render(<MarketBanner market={null} liveState="offline" />);
+    expect(screen.getByText("Practice exchange offline. Lessons still work.")).toBeInTheDocument();
+  });
   it("shows nothing when all is well", () => {
     const { container } = render(
       <MarketBanner market={{ open: true, next_open: null, delayed: false }} liveState="ready" />,

@@ -18,7 +18,7 @@ export default function StockPanel() {
         </span>
       </h2>
       <PriceChart key={selected} symbol={selected} />
-      <OrderForm symbol={selected} />
+      <OrderForm key={selected} symbol={selected} />
     </section>
   );
 }

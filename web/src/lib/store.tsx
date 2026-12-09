@@ -52,7 +52,8 @@ export type Playground = {
   /** Fills seen live, by order id, for catch-up notes under orders. */
   fills: Record<string, FillNote[]>;
   prices: Record<string, Price>;
-  market: MarketState;
+  /** null until the first /market answer arrives. */
+  market: MarketState | null;
   liveState: LiveState;
   selected: string | null;
   select(symbol: string | null): void;
@@ -119,7 +120,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   const [trades, setTrades] = useState<Trade[]>([]);
   const [fills, setFills] = useState<Record<string, FillNote[]>>({});
   const [prices, setPrices] = useState<Record<string, Price>>({});
-  const [mkt, setMkt] = useState<MarketState>({ open: false, next_open: null, delayed: false });
+  const [mkt, setMkt] = useState<MarketState | null>(null);
   const [liveState, setLiveState] = useState<LiveState>("connecting");
   const [selectedRaw, setSelected] = useState<string | null>(null);
   const [watchlist, setWatchlistState] = useState<string[]>([]);
@@ -136,7 +137,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   const socketRef = useRef<LiveSocket | null>(null);
 
   const applySnapshot = useCallback((snap: MarketSnapshot) => {
-    setMkt((m) => ({ open: snap.open, next_open: snap.next_open, delayed: snap.delayed ?? m.delayed }));
+    setMkt((m) => ({ open: snap.open, next_open: snap.next_open, delayed: snap.delayed ?? m?.delayed ?? false }));
     universeRef.current = snap.universe.map((q) => q.symbol);
     if (!watchlistReady.current) {
       watchlistReady.current = true;
@@ -165,7 +166,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
         setPrices((p) => ({ ...p, [e.symbol]: { ltp: e.ltp, at: e.at, stale: false } }));
         return;
       case "feed":
-        setMkt((m) => ({ ...m, delayed: e.delayed }));
+        setMkt((m) => (m ? { ...m, delayed: e.delayed } : m));
         return;
       case "wallet":
         if (mine(e.wallet.id)) setWallet((w) => (w ? { ...w, ...e.wallet } : w));
