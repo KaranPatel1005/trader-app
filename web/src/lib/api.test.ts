@@ -205,6 +205,15 @@ describe("apiFetch", () => {
     expect(go).toHaveBeenCalledWith("/login?reason=Account%20disabled");
   });
 
+  it("an account block clears the local session even when the logout request fails", async () => {
+    sb.state.signOutFails = true;
+    fetchMock.mockImplementation(async () => json(403, { detail: "Account disabled" }));
+    await caught(apiFetch("/me"));
+    expect(sb.auth.signOut).toHaveBeenCalledWith({ scope: "local" });
+    expect(sb.state.session).toBeNull(); // so /login does not find it and loop
+    expect(go).toHaveBeenCalledWith("/login?reason=Account%20disabled");
+  });
+
   it("several 403s together act once", async () => {
     fetchMock.mockImplementation(async () => json(403, { detail: "Account not set up" }));
     const all = await Promise.allSettled([apiFetch("/me"), apiFetch("/market")]);

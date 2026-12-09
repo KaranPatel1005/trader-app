@@ -110,7 +110,9 @@ async function leaveTo(url: string): Promise<void> {
   if (leaving) return; // several failing calls (or the socket) leave once
   leaving = true;
   try {
-    await supabase.auth.signOut();
+    // 'local' drops the stored session before any network call, so a failed /logout can
+    // never leave it behind (the login page would find it and send us back here, forever).
+    await supabase.auth.signOut({ scope: "local" });
   } catch {
     // Signed out locally or not, the login page is where to go.
   }

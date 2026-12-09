@@ -78,6 +78,9 @@ type FakeState = {
   /** backend_endpoint urls returned by successive reads; the last one repeats. */
   urls: string[];
   urlReads: number;
+  /** Make the /logout request fail (network, 5xx, 429): like auth-js, a 'global' or 'others'
+   * signOut then keeps the stored session; scope 'local' clears it first. */
+  signOutFails: boolean;
 };
 
 /**
@@ -90,6 +93,7 @@ export function fakeSupabase(session: FakeSession | null) {
     refreshed: null,
     urls: ["https://api-1.test"],
     urlReads: 0,
+    signOutFails: false,
   };
 
   const auth = {
@@ -101,8 +105,12 @@ export function fakeSupabase(session: FakeSession | null) {
       state.session = state.refreshed;
       return { data: { session: state.session, user: null }, error: null };
     }),
-    signOut: vi.fn(async () => {
-      state.session = null;
+    signOut: vi.fn(async (opts?: { scope?: "global" | "local" | "others" }) => {
+      const scope = opts?.scope ?? "global";
+      if (state.signOutFails && scope !== "local") {
+        return { error: { message: "logout request failed" } };
+      }
+      if (scope !== "others") state.session = null;
       return { error: null };
     }),
   };
@@ -135,6 +143,7 @@ export function fakeSupabase(session: FakeSession | null) {
       state.refreshed = null;
       state.urls = urls;
       state.urlReads = 0;
+      state.signOutFails = false;
       auth.getSession.mockClear();
       auth.refreshSession.mockClear();
       auth.signOut.mockClear();
