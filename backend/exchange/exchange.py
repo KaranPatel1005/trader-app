@@ -22,6 +22,12 @@ MAX_WALLET = 1_000_000_000
 # Client order ids of system square-offs; place() rejects user orders that use it.
 SQUAREOFF_PREFIX = "squareoff-"
 # The MIS time-rule reject reasons (place and modify).
+# _validate refusals that come before a price is known (bad fields), in its check order.
+_BEFORE_PRICE = frozenset({
+    "Invalid order", "Quantity must be a whole number of at least 1",
+    "Symbol not in the playground list", "Limit price is required",
+    "Trigger price is required", "Price not used by this order type", "Invalid price",
+    "Price must be greater than 0", "Price must be a multiple of ₹0.05"})
 MIS_ENTRY_CLOSED = "Intraday entries close at 15:00"
 MIS_SQUARING_OFF = "Intraday positions are being squared off"
 
@@ -276,28 +282,32 @@ class Exchange:
 
     def preview(self, req: OrderRequest, now: datetime) -> tuple[str | None, float, float]:
         """(reason `place` would give right now or None, charges, cash needed) for `req`.
-        Reads the state only: nothing is stored or changed. Charges and needs are 0.0 when the
-        price is not known (a refusal before the price check); "Not enough free cash" and "Not
-        enough shares to sell" still report them. Needs is the cash a BUY would block, 0.0 for
+        Reads the state only: nothing is stored or changed. Charges and needs are filled in
+        whenever the price is known, whatever the refusal (the market being closed included);
+        they are 0.0 only for a refusal before the price is known (bad order fields) or a
+        MARKET order with no tick. Needs is the cash a BUY would block, 0.0 for
         a SELL. Raises ValueError for a naive `now` or an unknown wallet."""
         now = self._require_aware(now)
         if not _hashable(req.wallet_id) or req.wallet_id not in self._state.wallets:
             raise ValueError(f"Unknown wallet {req.wallet_id}")
-        if self._day_closed(now) or self._before_mark(now):
-            return "Market closed", 0.0, 0.0
-        reason = self._validate(
+        checked = self._validate(
             wallet_id=req.wallet_id, symbol=req.symbol, side=req.side, product=req.product,
             type=req.type, qty=req.qty, limit_price=req.limit_price,
             trigger_price=req.trigger_price, now=now)[0]
-        if reason not in (None, "Not enough free cash", "Not enough shares to sell"):
-            return reason, 0.0, 0.0
+        if checked in _BEFORE_PRICE:
+            return checked, 0.0, 0.0
+        reason = ("Market closed" if self._day_closed(now) or self._before_mark(now)
+                  else checked)
         tick = self._config.tick
         limit, trigger = (None if p is None else round(round(p / tick) * tick, 2)
                           for p in (req.limit_price, req.trigger_price))
         side, product, type = (_member(Side, req.side), _member(Product, req.product),
                                _member(OrderType, req.type))
+        last = self._state.last_ticks.get(req.symbol)
+        if type == OrderType.MARKET and last is None:
+            return reason, 0.0, 0.0
         price, charges = self._leg_cost(side, product, type, req.qty, limit, trigger,
-                                        self._state.last_ticks[req.symbol].ltp)
+                                        None if last is None else last.ltp)
         needs = round(req.qty * price + charges, 2) if side == Side.BUY else 0.0
         if not (math.isfinite(charges) and math.isfinite(needs)):
             return reason, 0.0, 0.0

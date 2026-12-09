@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.auth.deps import User, current_user
 from backend.exchange.exchange import SQUAREOFF_PREFIX
+from backend.service import Refused
 
 router = APIRouter()
 
@@ -93,5 +94,9 @@ async def candles(symbol: str, request: Request, user: User = Depends(current_us
 @router.get("/days/{symbol}/{day}")
 async def saved_day(request: Request, user: User = Depends(current_user),
                     symbol: str = Path(pattern=r"^[A-Z0-9&_-]{1,32}$"),
-                    day: dt.date = Path()) -> list:
-    return await request.app.state.service.saved_day(symbol, day)
+                    day: str = Path(pattern=r"^\d{4}-\d{2}-\d{2}$")) -> list:
+    try:
+        when = dt.date.fromisoformat(day)
+    except ValueError:
+        raise Refused(422, "Invalid request: day") from None
+    return await request.app.state.service.saved_day(symbol, when)

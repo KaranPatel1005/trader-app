@@ -128,13 +128,39 @@ def test_preview_refusal_is_200(verifier, auth):
     with client_for(verifier, make_service(now=ist("2026-12-08 08:00"))) as client:
         r = client.post("/orders/preview", json=BODY, headers=auth)
     assert r.status_code == 200
-    assert r.json() == {"ok": False, "reason": "Market closed", "charges": 0.0, "needs": 0.0}
+    charges = leg_charges("BUY", 10, 100.0, INTRADAY)["total"]
+    assert r.json() == {"ok": False, "reason": "Market closed", "charges": charges,
+                        "needs": round(1000 + charges, 2)}
     with client_for(verifier, make_service()) as client:
         r = client.post("/orders/preview", headers=auth, json={**BODY, "limit_price": 50000.0})
     body = r.json()
     charges = leg_charges("BUY", 10, 50000.0, INTRADAY)["total"]
     assert (r.status_code, body["ok"], body["reason"]) == (200, False, "Not enough free cash")
     assert body["needs"] == round(10 * 50000.0 + charges, 2) and body["charges"] == charges
+
+
+def test_preview_closed_market_still_reports_needs(verifier, auth):
+    with client_for(verifier, make_service()) as client:
+        open_body = client.post("/orders/preview", json=BODY, headers=auth).json()
+    with client_for(verifier, make_service(now=ist("2026-12-08 08:00"))) as client:
+        closed = client.post("/orders/preview", json=BODY, headers=auth).json()
+    assert closed["reason"] == "Market closed" and open_body["reason"] is None
+    assert closed["needs"] == open_body["needs"] > 0
+    assert closed["charges"] == open_body["charges"] > 0
+
+
+def test_preview_market_without_tick_is_zero_and_bad_fields_too(verifier, auth):
+    service = make_service()
+    service._ex.state.last_ticks.clear()
+    with client_for(verifier, service) as client:
+        r = client.post("/orders/preview", headers=auth,
+                        json={**BODY, "type": "MARKET", "limit_price": None}).json()
+        bad = client.post("/orders/preview", headers=auth,
+                          json={**BODY, "limit_price": 100.03}).json()
+        limit = client.post("/orders/preview", json=BODY, headers=auth).json()
+    assert (r["needs"], r["charges"]) == (0.0, 0.0) and r["reason"] == "Price not live right now"
+    assert (bad["needs"], bad["charges"]) == (0.0, 0.0)
+    assert limit["needs"] > 0 and limit["reason"] == "Price not live right now"
 
 
 def test_preview_changes_nothing(client, auth, service):
@@ -228,7 +254,8 @@ def test_day_storage_failure_503(verifier, auth, monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["/days/tcs/2026-12-01", "/days/TCS/2026-13-01",
-                                  "/days/TCS/yesterday", "/days/" + "A" * 33 + "/2026-12-01"])
+                                  "/days/TCS/yesterday", "/days/TCS/1764547200",
+                                  "/days/TCS/2026-12-01T00:00:00Z", "/days/TCS/2026-02-30", "/days/" + "A" * 33 + "/2026-12-01"])
 def test_day_bad_symbol_or_day_422(client, auth, path):
     assert client.get(path, headers=auth).status_code == 422
 
