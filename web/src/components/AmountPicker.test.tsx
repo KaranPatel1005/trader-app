@@ -31,4 +31,24 @@ describe("AmountPicker", () => {
     await userEvent.click(screen.getByRole("button", { name: "Use this amount" }));
     expect(onPick).toHaveBeenCalledWith(250000);
   });
+
+  it("accepts Indian grouping, spaces and a rupee sign ('₹ 1,00,000')", async () => {
+    const onPick = vi.fn();
+    render(<AmountPicker limits={limits} onPick={onPick} />);
+    await userEvent.type(screen.getByLabelText("Custom amount"), "₹ 1,00,000");
+    await userEvent.click(screen.getByRole("button", { name: "Use this amount" }));
+    expect(onPick).toHaveBeenCalledWith(100000);
+  });
+
+  it("refuses anything but whole digits (hex, exponent, decimals)", async () => {
+    const onPick = vi.fn();
+    render(<AmountPicker limits={limits} onPick={onPick} />);
+    for (const text of ["0x186A0", "1e5", "100000.5"]) {
+      await userEvent.clear(screen.getByLabelText("Custom amount"));
+      await userEvent.type(screen.getByLabelText("Custom amount"), text);
+      await userEvent.click(screen.getByRole("button", { name: "Use this amount" }));
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    }
+    expect(onPick).not.toHaveBeenCalled();
+  });
 });

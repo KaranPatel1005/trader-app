@@ -19,8 +19,11 @@ export default function AmountPicker({
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
-    const n = Number(custom);
-    if (custom.trim() === "" || !Number.isFinite(n) || n < limits.min || n > limits.max) {
+    // Presets read '₹1,00,000', so people type it that way: drop commas, spaces and ₹, then
+    // take whole digits only (no hex, exponent or decimals).
+    const digits = custom.replace(/[,\s₹]/g, "");
+    const n = Number(digits);
+    if (!/^\d+$/.test(digits) || n < limits.min || n > limits.max) {
       setShowError(true);
       return;
     }
