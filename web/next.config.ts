@@ -40,6 +40,9 @@ const csp = [
 ].join("; ");
 
 const nextConfig: NextConfig = {
+  // The end-to-end tests run a second `next dev` (with no NEXT_PUBLIC_BACKEND_URL) beside the
+  // first; Next allows one dev server per build folder, so that one gets its own. Unset: .next.
+  distDir: process.env.NEXT_DIST_DIR || ".next",
   async headers() {
     return [
       {
