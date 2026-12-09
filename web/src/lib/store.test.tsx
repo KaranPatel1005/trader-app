@@ -8,16 +8,24 @@ vi.mock("@/lib/env", () => ({
 }));
 
 const tables: Record<string, unknown[]> = {};
+const ctl: { gate: Promise<void> | null; walletReads: number } = { gate: null, walletReads: 0 };
 vi.mock("@/lib/supabase", () => {
   const from = (table: string) => {
-    const result = () => ({ data: tables[table] ?? [], error: null });
+    const result = async () => {
+      if (table === "wallets") ctl.walletReads += 1;
+      else if (ctl.gate) await ctl.gate;
+      return { data: tables[table] ?? [], error: null };
+    };
     const b: Record<string, unknown> = {};
     b.select = () => b;
     b.eq = () => b;
     b.order = () => b;
     b.limit = () => b;
-    b.maybeSingle = async () => ({ data: (tables[table] ?? [])[0] ?? null, error: null });
-    b.then = (res: (v: unknown) => unknown) => Promise.resolve(result()).then(res);
+    b.maybeSingle = async () => {
+      const r = await result();
+      return { data: (r.data as unknown[])[0] ?? null, error: null };
+    };
+    b.then = (res: (v: unknown) => unknown) => result().then(res);
     return b;
   };
   return {
@@ -73,6 +81,8 @@ async function mount(): Promise<FakeSocket> {
 
 beforeEach(() => {
   FakeSocket.reset();
+  ctl.gate = null;
+  ctl.walletReads = 0;
   vi.stubGlobal("WebSocket", FakeSocket);
   for (const k of Object.keys(tables)) delete tables[k];
   tables.wallets = [wallet];
@@ -161,5 +171,67 @@ describe("PlaygroundProvider", () => {
       s.emitMessage({ type: "feed", delayed: true });
     });
     expect(ctx.market.delayed).toBe(true);
+  });
+
+  it("keeps an order event that arrives before the first load commits", async () => {
+    let release!: () => void;
+    ctl.gate = new Promise<void>((r) => (release = r));
+    render(
+      <PlaygroundProvider>
+        <Probe />
+      </PlaygroundProvider>,
+    );
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+    const s = FakeSocket.last();
+    await act(async () => {
+      s.emitOpen();
+      s.emitMessage({ type: "ready" });
+      s.emitMessage({ type: "order", order: mkOrder("FILLED", "2026-12-09T04:05:00Z") });
+    });
+    await act(async () => release());
+    await waitFor(() => expect(ctx.orders[0]?.status).toBe("FILLED"));
+  });
+
+  it("reloads after an unknown-wallet event that arrived during a load", async () => {
+    let release!: () => void;
+    ctl.gate = new Promise<void>((r) => (release = r));
+    render(
+      <PlaygroundProvider>
+        <Probe />
+      </PlaygroundProvider>,
+    );
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+    await waitFor(() => expect(ctl.walletReads).toBe(1)); // read w1, other queries pending
+    const s = FakeSocket.last();
+    tables.wallets = [{ ...wallet, id: "w2", cash: "50000" }];
+    tables.orders = [];
+    await act(async () => {
+      s.emitOpen();
+      s.emitMessage({ type: "ready" });
+      s.emitMessage({ type: "wallet", wallet: { id: "w2", cash: 50000, blocked_cash: 0, free_cash: 50000 } });
+    });
+    await act(async () => release());
+    await waitFor(() => expect(ctx.wallet?.id).toBe("w2"));
+    expect(ctl.walletReads).toBe(2);
+  });
+
+  it("reloads the rows after a reconnect", async () => {
+    const s = await mount();
+    const before = ctl.walletReads;
+    await act(async () => s.emitClose(1006));
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(2), { timeout: 3000 });
+    await act(async () => {
+      const s2 = FakeSocket.last();
+      s2.emitOpen();
+      s2.emitMessage({ type: "ready" });
+    });
+    await waitFor(() => expect(ctl.walletReads).toBeGreaterThan(before));
+  });
+
+  it("dedupes and caps the watchlist it sets", async () => {
+    await mount();
+    await act(async () => ctx.setWatchlist(["A", "A", ...Array.from({ length: 60 }, (_, i) => `S${i}`)]));
+    expect(ctx.watchlist).toHaveLength(50);
+    expect(new Set(ctx.watchlist).size).toBe(50);
   });
 });

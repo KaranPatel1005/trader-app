@@ -12,7 +12,7 @@ import {
 } from "react";
 import { market as fetchMarket } from "./api";
 import { applyBookEvent, upsertOrder } from "./book";
-import { LiveSocket, type LiveState } from "./live";
+import { LiveSocket, MAX_WATCH, type LiveState } from "./live";
 import { useMe } from "./session";
 import { supabase } from "./supabase";
 import {
@@ -128,7 +128,9 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   const walletIdRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
   const loadGen = useRef(0);
-  const loading = useRef(false);
+  const loading = useRef(true); // the first load starts right after mount
+  const queue = useRef<LiveEvent[]>([]);
+  const everReady = useRef(false);
   const universeRef = useRef<string[]>([]);
   const watchlistReady = useRef(false);
   const socketRef = useRef<LiveSocket | null>(null);
@@ -153,27 +155,9 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const loadAll = useCallback(async () => {
-    const gen = ++loadGen.current;
-    loading.current = true;
-    try {
-      const r = await loadRows();
-      if (!aliveRef.current || gen !== loadGen.current) return;
-      walletIdRef.current = r.wallet?.id ?? null;
-      setWallet(r.wallet);
-      setOrders(r.orders);
-      setPositions(r.positions);
-      setHoldings(r.holdings);
-      setTrades(r.trades);
-      setFills({});
-    } catch (err) {
-      if (aliveRef.current) console.warn("Could not load the playground", err);
-    } finally {
-      if (gen === loadGen.current) loading.current = false;
-    }
-  }, []);
-
-  const onEvent = useCallback((e: LiveEvent) => {
+  // Merge one event into the book. Idempotent, so a queued event that the load already
+  // reflects does no harm. A wallet event for an unknown id is handled by the callers.
+  const apply = useCallback((e: LiveEvent) => {
     if (!aliveRef.current) return;
     const mine = (id: string) => id === walletIdRef.current;
     switch (e.type) {
@@ -184,11 +168,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
         setMkt((m) => ({ ...m, delayed: e.delayed }));
         return;
       case "wallet":
-        if (mine(e.wallet.id)) {
-          setWallet((w) => (w ? { ...w, ...e.wallet } : w));
-        } else if (!loading.current) {
-          void loadAll(); // a new wallet (admin reset)
-        }
+        if (mine(e.wallet.id)) setWallet((w) => (w ? { ...w, ...e.wallet } : w));
         return;
       case "order":
         if (mine(e.order.wallet_id)) setOrders((l) => upsertOrder(l, e.order));
@@ -221,7 +201,57 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
       default:
         return;
     }
-  }, [loadAll]);
+  }, []);
+
+  const loadAll = useCallback(async function run(): Promise<void> {
+    const gen = ++loadGen.current;
+    loading.current = true;
+    try {
+      const r = await loadRows();
+      if (!aliveRef.current || gen !== loadGen.current) return;
+      walletIdRef.current = r.wallet?.id ?? null;
+      setWallet(r.wallet);
+      setOrders(r.orders);
+      setPositions(r.positions);
+      setHoldings(r.holdings);
+      setTrades(r.trades);
+      setFills({});
+      // Events that arrived while the rows were being read: replay those for this wallet.
+      loading.current = false;
+      const queued = queue.current.splice(0);
+      let reload = false;
+      for (const e of queued) {
+        if (e.type === "wallet" && e.wallet.id !== walletIdRef.current) reload = true;
+        else apply(e);
+      }
+      if (reload) void run(); // a new wallet (admin reset) that the read may have missed
+    } catch (err) {
+      if (aliveRef.current) console.warn("Could not load the playground", err);
+    } finally {
+      if (gen === loadGen.current) {
+        loading.current = false;
+      }
+    }
+  }, [apply]);
+
+  const onEvent = useCallback(
+    (e: LiveEvent) => {
+      if (!aliveRef.current) return;
+      const scoped =
+        e.type === "order" || e.type === "fill" || e.type === "position" ||
+        e.type === "holding" || e.type === "trade" || e.type === "wallet";
+      if (scoped && loading.current) {
+        queue.current.push(e);
+        return;
+      }
+      if (e.type === "wallet" && e.wallet.id !== walletIdRef.current) {
+        void loadAll(); // a new wallet (admin reset)
+        return;
+      }
+      apply(e);
+    },
+    [apply, loadAll],
+  );
 
   // Rows: on mount and whenever the account's wallet changes.
   useEffect(() => {
@@ -251,7 +281,18 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   // The live socket, created in an effect only.
   useEffect(() => {
     aliveRef.current = true;
-    const sock = new LiveSocket({ onEvent, onState: (s) => aliveRef.current && setLiveState(s) });
+    const sock = new LiveSocket({
+      onEvent,
+      onState: (st) => {
+        if (!aliveRef.current) return;
+        setLiveState(st);
+        // After a reconnect nothing is replayed: re-read the rows to close the gap.
+        if (st === "ready") {
+          if (everReady.current) void loadAll();
+          everReady.current = true;
+        }
+      },
+    });
     socketRef.current = sock;
     sock.start();
     return () => {
@@ -259,7 +300,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
       sock.stop();
       socketRef.current = null;
     };
-  }, [onEvent]);
+  }, [onEvent, loadAll]);
 
   const selected = selectedRaw ?? watchlist[0] ?? null;
 
@@ -280,8 +321,9 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
   }, [watchKey]);
 
   const setWatchlist = useCallback((list: string[]) => {
-    setWatchlistState(list);
-    saveWatchlist(list);
+    const clean = [...new Set(list)].slice(0, MAX_WATCH);
+    setWatchlistState(clean);
+    saveWatchlist(clean);
   }, []);
 
   const value = useMemo<Playground>(
