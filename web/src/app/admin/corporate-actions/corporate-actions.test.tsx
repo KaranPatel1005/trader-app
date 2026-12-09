@@ -97,4 +97,34 @@ describe("corporate actions", () => {
       "Apply this on the evening before the ex-date",
     );
   });
+
+  it("offline on Confirm leaves no Confirm button and says it may already have gone through", async () => {
+    h.corporateAction.mockRejectedValue(new ApiError(0, "Practice exchange offline. Lessons still work."));
+    await fill("split", "1", "2");
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This may already have been applied. Check the Audit page before trying again.",
+    );
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+  });
+
+  it("an unexpected error is treated the same way", async () => {
+    h.corporateAction.mockRejectedValue(new TypeError("body cut short"));
+    await fill("split", "1", "2");
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This may already have been applied. Check the Audit page before trying again.",
+    );
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+  });
+
+  it("clears the form after success, so Review cannot resend the same action", async () => {
+    await fill("split", "1", "2");
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Applied. 12 holdings changed.");
+    expect(screen.getByLabelText("Symbol")).toHaveValue("");
+    expect(screen.getByLabelText("Shares before")).toHaveValue("");
+    expect(screen.getByLabelText("Shares after")).toHaveValue("");
+    expect(screen.getByLabelText("Ex-date")).toHaveValue("");
+  });
 });

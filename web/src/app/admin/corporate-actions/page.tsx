@@ -32,6 +32,8 @@ function describe(kind: "split" | "bonus", symbol: string, a: number, b: number,
 
 type Pending = { request: CorporateActionRequest; text: string };
 
+const MAYBE_APPLIED = "This may already have been applied. Check the Audit page before trying again.";
+
 export default function CorporateActionsPage() {
   const [symbol, setSymbol] = useState("");
   const [kind, setKind] = useState<"split" | "bonus">("split");
@@ -86,8 +88,19 @@ export default function CorporateActionsPage() {
           : null;
       setDone(n === null || !Number.isFinite(n) ? "Applied." : `Applied. ${n} ${n === 1 ? "holding" : "holdings"} changed.`);
       setPending(null);
+      // A fresh form: Review then Confirm again must not resend the same action.
+      setSymbol("");
+      setFirst("");
+      setSecond("");
+      setExDate("");
     } catch (e) {
-      setError(e instanceof ApiError ? e.detail : "Could not apply that. Check before trying again.");
+      if (e instanceof ApiError && e.status !== 0) {
+        setError(e.detail); // a plain refusal: nothing was applied
+      } else {
+        // Offline or cut short: the request may have reached the backend and been applied.
+        setPending(null);
+        setError(MAYBE_APPLIED);
+      }
     } finally {
       setBusy(false);
     }
