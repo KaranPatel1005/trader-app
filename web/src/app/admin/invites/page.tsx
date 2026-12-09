@@ -13,7 +13,7 @@ export default function InvitesPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Links exist only in this component's state; leaving the page drops them.
-  const [created, setCreated] = useState<string | null>(null);
+  const [created, setCreated] = useState<{ id: string; link: string } | null>(null);
   const [fresh, setFresh] = useState<{ id: string; link: string } | null>(null);
   const [revoking, setRevoking] = useState<string | null>(null);
 
@@ -48,7 +48,7 @@ export default function InvitesPage() {
     e.preventDefault();
     void run(async () => {
       const r = await admin.createInvite(name.trim(), email.trim());
-      setCreated(r.link);
+      setCreated({ id: r.invite.id, link: r.link });
       setFresh(null);
       setName("");
       setEmail("");
@@ -73,7 +73,7 @@ export default function InvitesPage() {
         </button>
       </form>
       {error && <p role="alert">{error}</p>}
-      {created && <CopyLink link={created} />}
+      {created && <CopyLink key={created.link} link={created.link} />}
 
       <h2>Pending</h2>
       {invites === null ? (
@@ -97,6 +97,7 @@ export default function InvitesPage() {
                         await admin.revokeInvite(i.id);
                         setRevoking(null);
                         if (fresh?.id === i.id) setFresh(null);
+                        if (created?.id === i.id) setCreated(null);
                         await load();
                       })
                     }
@@ -109,25 +110,33 @@ export default function InvitesPage() {
                 </span>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      void run(async () => {
-                        const r = await admin.freshLink(i.id);
-                        setCreated(null);
-                        setFresh({ id: i.id, link: r.link });
-                      })
-                    }
-                  >
-                    New link
-                  </button>{" "}
+                  {i.expired ? (
+                    <>
+                      <span>Revoke, then create a new invite.</span>{" "}
+                    </>
+                  ) : (
+                    <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void run(async () => {
+                          const r = await admin.freshLink(i.id);
+                          setCreated(null);
+                          setFresh({ id: i.id, link: r.link });
+                        })
+                      }
+                    >
+                      New link
+                    </button>{" "}
+                    </>
+                  )}
                   <button type="button" disabled={busy} onClick={() => setRevoking(i.id)}>
                     Revoke
                   </button>
                 </>
               )}
-              {fresh?.id === i.id && <CopyLink link={fresh.link} />}
+              {fresh?.id === i.id && <CopyLink key={fresh.link} link={fresh.link} />}
             </li>
           ))}
         </ul>

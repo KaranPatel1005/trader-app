@@ -177,6 +177,12 @@ export default function UserDetailPage() {
 
           <section>
             <h2>Reset wallet for them</h2>
+            {id === me?.profile.id ? (
+              <p>
+                This is your own account. Reset your wallet from <Link href="/wallet">Wallet</Link>.
+              </p>
+            ) : (
+              <>
             <p>Pick the amount you would really trade.</p>
             {amount == null ? (
               me && (
@@ -202,6 +208,8 @@ export default function UserDetailPage() {
               </div>
             )}
             {done && <p role="status">The wallet was reset.</p>}
+              </>
+            )}
           </section>
         </>
       )}

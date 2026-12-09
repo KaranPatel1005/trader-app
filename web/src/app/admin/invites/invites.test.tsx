@@ -110,3 +110,36 @@ describe("invites", () => {
     );
   });
 });
+
+describe("invites fixes", () => {
+  it("an expired invite has no New link and shows the hint", async () => {
+    h.invites.mockResolvedValue([{ ...INV, expired: true }]);
+    render(<InvitesPage />);
+    expect(await screen.findByText("Revoke, then create a new invite.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New link" })).toBeNull();
+  });
+
+  it("revoking the invite just created clears its link", async () => {
+    h.createInvite.mockResolvedValue({ invite: INV, link: "https://app.test/welcome#token=abc" });
+    h.invites.mockResolvedValue([INV]);
+    h.revokeInvite.mockResolvedValue({ ...INV, revoked: true });
+    render(<InvitesPage />);
+    await fillAndCreate();
+    await screen.findByLabelText("Invite link");
+    await userEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(screen.queryByLabelText("Invite link")).toBeNull());
+  });
+
+  it("the Copied note does not survive a new link", async () => {
+    h.invites.mockResolvedValue([INV]);
+    h.createInvite.mockResolvedValue({ invite: INV, link: "https://app.test/welcome#token=abc" });
+    h.freshLink.mockResolvedValue({ link: "https://app.test/welcome#token=new" });
+    render(<InvitesPage />);
+    await fillAndCreate();
+    await userEvent.click(await screen.findByRole("button", { name: "Copy" }));
+    expect(await screen.findByText("Copied.")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "New link" }));
+    await waitFor(() => expect(screen.queryByText("Copied.")).toBeNull());
+  });
+});
