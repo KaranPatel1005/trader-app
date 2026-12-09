@@ -64,6 +64,18 @@ const mkOrder = (status: string, updated_at: string) => ({
   placed_at: "2026-12-09T04:00:00Z", updated_at,
 });
 
+const CATCH_UP_NOTE = "Filled while the practice exchange was offline, using minute prices.";
+const catchUpRow = {
+  id: "f9", order_id: "o1", user_id: "u", wallet_id: "w1", symbol: "TCS", side: "BUY",
+  product: "MIS", qty: "1", price: "100.5", ltp_at_fill: "100.5", charges: {}, source: "catch_up",
+  filled_at: "2026-12-09T04:05:00Z",
+};
+const catchUpEvent = {
+  id: "f9", order_id: "o1", user_id: "u", wallet_id: "w1", symbol: "TCS", side: "BUY",
+  product: "MIS", qty: 1, price: "100.5", ltp: 100.5, charges: {}, source: "catch_up",
+  at: "2026-12-09T04:05:00Z",
+};
+
 async function mount(): Promise<FakeSocket> {
   render(
     <PlaygroundProvider>
@@ -229,6 +241,34 @@ describe("PlaygroundProvider", () => {
       s2.emitMessage({ type: "ready" });
     });
     await waitFor(() => expect(ctl.walletReads).toBeGreaterThan(before));
+  });
+
+  it("seeds catch-up notes from the fills rows, with the spec's note text", async () => {
+    tables.fills = [catchUpRow];
+    await mount();
+    await waitFor(() => expect(ctx.fills.o1?.length).toBe(1));
+    expect(ctx.fills.o1[0].fill.source).toBe("catch_up");
+    expect(ctx.fills.o1[0].note).toBe(CATCH_UP_NOTE);
+  });
+
+  it("keeps a catch-up note through a reconnect reload", async () => {
+    const s = await mount();
+    await act(async () => {
+      s.emitMessage({ type: "fill", fill: { ...catchUpEvent }, note: "given by the backend" });
+    });
+    expect(ctx.fills.o1[0].note).toBe("given by the backend");
+    const before = ctl.walletReads;
+    await act(async () => s.emitClose(1006));
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(2), { timeout: 3000 });
+    await act(async () => {
+      const s2 = FakeSocket.last();
+      s2.emitOpen();
+      s2.emitMessage({ type: "ready" });
+    });
+    await waitFor(() => expect(ctl.walletReads).toBeGreaterThan(before));
+    await act(async () => {});
+    expect(ctx.fills.o1).toHaveLength(1);
+    expect(ctx.fills.o1[0].note).toBe("given by the backend");
   });
 
   it("dedupes and caps the watchlist it sets", async () => {

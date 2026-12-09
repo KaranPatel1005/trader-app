@@ -1,7 +1,9 @@
 import { inr } from "./format";
 import type { Fill, Order } from "./types";
 
-const CATCH_UP = "Filled while the practice exchange was offline, using minute prices. ";
+/** Spec §6: shown with every catch-up fill (the backend's NOTE; fills rows do not store it). */
+export const CATCH_UP_NOTE = "Filled while the practice exchange was offline, using minute prices.";
+const CATCH_UP = `${CATCH_UP_NOTE} `;
 
 /** Plain-words reason a fill got its price. Pure; amounts use inr. */
 export function whyFilled(order: Order, fill: Fill): string {

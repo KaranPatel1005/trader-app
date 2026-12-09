@@ -30,6 +30,7 @@ import {
   type Wallet,
 } from "./types";
 import { loadWatchlist, saveWatchlist, watchSet } from "./watch";
+import { CATCH_UP_NOTE } from "./whyFilled";
 
 export type Price = { ltp: number; at: string | null; stale: boolean };
 export type MarketState = { open: boolean; next_open: string | null; delayed: boolean };
@@ -49,7 +50,7 @@ export type Playground = {
   positions: Position[];
   holdings: Holding[];
   trades: Trade[];
-  /** Fills seen live, by order id, for catch-up notes under orders. */
+  /** Catch-up fills (read with the rows, or seen live), by order id, for notes under orders. */
   fills: Record<string, FillNote[]>;
   prices: Record<string, Price>;
   /** null until the first /market answer arrives. */
@@ -80,6 +81,7 @@ type Rows = {
   positions: Position[];
   holdings: Holding[];
   trades: Trade[];
+  catchUps: Fill[];
 };
 
 function rows<T>(data: unknown): T[] {
@@ -89,24 +91,45 @@ function rows<T>(data: unknown): T[] {
 async function loadRows(): Promise<Rows> {
   const w = await supabase.from("wallets").select("*").eq("active", true).maybeSingle();
   if (w.error) throw new Error(w.error.message);
-  if (!w.data) return { wallet: null, orders: [], positions: [], holdings: [], trades: [] };
+  if (!w.data) return { wallet: null, orders: [], positions: [], holdings: [], trades: [], catchUps: [] };
   const wallet = fromRow<Wallet>(w.data as Record<string, unknown>);
   if (wallet.free_cash === undefined) wallet.free_cash = wallet.cash - wallet.blocked_cash;
   const id = wallet.id;
-  const [o, p, h, t] = await Promise.all([
+  const [o, p, h, t, f] = await Promise.all([
     supabase.from("orders").select("*").eq("wallet_id", id).order("placed_at", { ascending: false }).limit(LIMIT),
     supabase.from("positions").select("*").eq("wallet_id", id),
     supabase.from("holdings").select("*").eq("wallet_id", id),
     supabase.from("trades").select("*").eq("wallet_id", id).order("closed_at", { ascending: false }).limit(LIMIT),
+    supabase.from("fills").select("*").eq("wallet_id", id).eq("source", "catch_up").order("filled_at", { ascending: false }).limit(LIMIT),
   ]);
-  for (const r of [o, p, h, t]) if (r.error) throw new Error(r.error.message);
+  for (const r of [o, p, h, t, f]) if (r.error) throw new Error(r.error.message);
   return {
     wallet,
     orders: rows<Order>(o.data),
     positions: rows<Position>(p.data),
     holdings: rows<Holding>(h.data),
     trades: rows<Trade>(t.data),
+    catchUps: rows<Fill>(f.data),
   };
+}
+
+/** Notes already held for this wallet, plus the catch-up fills just read; deduped by fill id. */
+function mergeCatchUps(
+  have: Record<string, FillNote[]>,
+  walletId: string | null,
+  catchUps: Fill[],
+): Record<string, FillNote[]> {
+  const next: Record<string, FillNote[]> = {};
+  for (const [orderId, list] of Object.entries(have)) {
+    const kept = list.filter((x) => x.fill.wallet_id === walletId);
+    if (kept.length) next[orderId] = kept;
+  }
+  for (const fill of catchUps) {
+    const list = next[fill.order_id] ?? [];
+    if (list.some((x) => x.fill.id === fill.id)) continue;
+    next[fill.order_id] = [...list, { fill, note: CATCH_UP_NOTE }];
+  }
+  return next;
 }
 
 export function PlaygroundProvider({ children }: { children: ReactNode }) {
@@ -221,7 +244,7 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
       setPositions(r.positions);
       setHoldings(r.holdings);
       setTrades(r.trades);
-      setFills({});
+      setFills((have) => mergeCatchUps(have, r.wallet?.id ?? null, r.catchUps));
       // Events that arrived while the rows were being read: replay those for this wallet.
       loading.current = false;
       const queued = queue.current.splice(0);
