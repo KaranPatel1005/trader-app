@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import AppShell from "@/components/AppShell";
 import ChargesTable from "@/components/ChargesTable";
 import DayChart, { type DayMarker } from "@/components/DayChart";
+import { tradeLeg } from "@/lib/book";
 import { inr, istDateTime } from "@/lib/format";
 import { RequireStep } from "@/lib/session";
 import { supabase } from "@/lib/supabase";
@@ -86,8 +87,9 @@ function TradeDetail() {
   if (buyFill) markers.push({ kind: "entry", at: buyFill.filled_at, price: buyFill.price });
   if (sellFill) markers.push({ kind: "exit", at: sellFill.filled_at, price: sellFill.price });
   const day = istDay.format(new Date(trade.closed_at));
-  const buyCharges = buyFill?.charges ?? { total: trade.buy_charges };
-  const sellCharges = sellFill?.charges ?? { total: trade.sell_charges };
+  // This trade's share of each fill's charges, so the table agrees with the trade's net.
+  const buyCharges = tradeLeg(buyFill?.charges, trade.buy_charges);
+  const sellCharges = tradeLeg(sellFill?.charges, trade.sell_charges);
 
   return (
     <main>

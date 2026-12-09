@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyBookEvent, todayPnl, totalCharges, unrealised, upsertOrder } from "./book";
+import { applyBookEvent, todayPnl, totalCharges, tradeLeg, unrealised, upsertOrder } from "./book";
 import type { Order, Position, Trade } from "./types";
 
 function order(id: string, updated_at: string, placed_at: string, status: Order["status"] = "OPEN"): Order {
@@ -70,5 +70,22 @@ describe("totalCharges", () => {
     const t = trade("2026-12-09T09:00:00Z", 1, 3);
     const u = { ...trade("2026-12-09T09:00:00Z", 1), charges: undefined, buy_charges: 1, sell_charges: 2 };
     expect(totalCharges([t, u])).toBe(6);
+  });
+});
+
+describe("tradeLeg", () => {
+  it("scales a fill's charges to this trade's share (a 4-of-10 partial sell)", () => {
+    const fill = { brokerage: 20, stt: 10, gst: 3.6, total: 33.6 };
+    expect(tradeLeg(fill, 13.44)).toEqual({ brokerage: 8, stt: 4, gst: 1.44, total: 13.44 });
+  });
+
+  it("the total row is always the trade's own figure", () => {
+    const leg = tradeLeg({ brokerage: 0.01, stt: 0.01, total: 0.02 }, 0.01);
+    expect(leg.total).toBe(0.01);
+  });
+
+  it("with no fill charges, only the trade's total", () => {
+    expect(tradeLeg(undefined, 12)).toEqual({ total: 12 });
+    expect(tradeLeg({ total: 0 }, 0)).toEqual({ total: 0 });
   });
 });

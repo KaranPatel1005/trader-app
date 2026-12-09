@@ -71,3 +71,24 @@ export function totalCharges(trades: Trade[]): number {
   for (const t of trades) sum += t.charges?.total ?? t.buy_charges + t.sell_charges;
   return round2(sum);
 }
+
+/**
+ * One leg of a trade's charges table. A fill can be shared by several trades (a partial
+ * sell, or one SELL closing two lots), and the engine gives each trade only its slice, so
+ * each key of the fill's charges is scaled by tradeAmount / fill total. The total is the
+ * trade's own figure; per-key rows may differ from it by a paisa of rounding.
+ */
+export function tradeLeg(
+  fillCharges: Record<string, number> | undefined,
+  tradeAmount: number,
+): Record<string, number> {
+  const total = fillCharges?.total;
+  if (!fillCharges || !total) return { total: tradeAmount };
+  const share = tradeAmount / total;
+  const leg: Record<string, number> = {};
+  for (const [k, v] of Object.entries(fillCharges)) {
+    if (k !== "total") leg[k] = round2(v * share);
+  }
+  leg.total = tradeAmount;
+  return leg;
+}
