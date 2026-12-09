@@ -1,0 +1,309 @@
+"use client";
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { market as fetchMarket } from "./api";
+import { applyBookEvent, upsertOrder } from "./book";
+import { LiveSocket, type LiveState } from "./live";
+import { useMe } from "./session";
+import { supabase } from "./supabase";
+import {
+  fromRow,
+  type Fill,
+  type Holding,
+  type LiveEvent,
+  type MarketSnapshot,
+  type Order,
+  type Position,
+  type Product,
+  type OrderType,
+  type Side,
+  type Trade,
+  type Wallet,
+} from "./types";
+import { loadWatchlist, saveWatchlist, watchSet } from "./watch";
+
+export type Price = { ltp: number; at: string | null; stale: boolean };
+export type MarketState = { open: boolean; next_open: string | null; delayed: boolean };
+export type FillNote = { fill: Fill; note?: string };
+export type Draft = Partial<{
+  side: Side;
+  product: Product;
+  type: OrderType;
+  qty: number;
+  limit: number;
+  trigger: number;
+}>;
+
+export type Playground = {
+  wallet: Wallet | null;
+  orders: Order[];
+  positions: Position[];
+  holdings: Holding[];
+  trades: Trade[];
+  /** Fills seen live, by order id, for catch-up notes under orders. */
+  fills: Record<string, FillNote[]>;
+  prices: Record<string, Price>;
+  market: MarketState;
+  liveState: LiveState;
+  selected: string | null;
+  select(symbol: string | null): void;
+  watchlist: string[];
+  setWatchlist(list: string[]): void;
+  draft: Draft | null;
+  setDraft(d: Draft | null): void;
+};
+
+const POLL_MS = 30_000;
+const LIMIT = 200;
+
+const Ctx = createContext<Playground | null>(null);
+
+export function usePlayground(): Playground {
+  const v = useContext(Ctx);
+  if (!v) throw new Error("usePlayground must be used inside <PlaygroundProvider>");
+  return v;
+}
+
+type Rows = {
+  wallet: Wallet | null;
+  orders: Order[];
+  positions: Position[];
+  holdings: Holding[];
+  trades: Trade[];
+};
+
+function rows<T>(data: unknown): T[] {
+  return Array.isArray(data) ? data.map((r) => fromRow<T>(r as Record<string, unknown>)) : [];
+}
+
+async function loadRows(): Promise<Rows> {
+  const w = await supabase.from("wallets").select("*").eq("active", true).maybeSingle();
+  if (w.error) throw new Error(w.error.message);
+  if (!w.data) return { wallet: null, orders: [], positions: [], holdings: [], trades: [] };
+  const wallet = fromRow<Wallet>(w.data as Record<string, unknown>);
+  if (wallet.free_cash === undefined) wallet.free_cash = wallet.cash - wallet.blocked_cash;
+  const id = wallet.id;
+  const [o, p, h, t] = await Promise.all([
+    supabase.from("orders").select("*").eq("wallet_id", id).order("placed_at", { ascending: false }).limit(LIMIT),
+    supabase.from("positions").select("*").eq("wallet_id", id),
+    supabase.from("holdings").select("*").eq("wallet_id", id),
+    supabase.from("trades").select("*").eq("wallet_id", id).order("closed_at", { ascending: false }).limit(LIMIT),
+  ]);
+  for (const r of [o, p, h, t]) if (r.error) throw new Error(r.error.message);
+  return {
+    wallet,
+    orders: rows<Order>(o.data),
+    positions: rows<Position>(p.data),
+    holdings: rows<Holding>(h.data),
+    trades: rows<Trade>(t.data),
+  };
+}
+
+export function PlaygroundProvider({ children }: { children: ReactNode }) {
+  const { me } = useMe();
+  const meWalletId = me?.wallet?.id ?? null;
+
+  const [wallet, setWallet] = useState<Wallet | null>(null);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [positions, setPositions] = useState<Position[]>([]);
+  const [holdings, setHoldings] = useState<Holding[]>([]);
+  const [trades, setTrades] = useState<Trade[]>([]);
+  const [fills, setFills] = useState<Record<string, FillNote[]>>({});
+  const [prices, setPrices] = useState<Record<string, Price>>({});
+  const [mkt, setMkt] = useState<MarketState>({ open: false, next_open: null, delayed: false });
+  const [liveState, setLiveState] = useState<LiveState>("connecting");
+  const [selectedRaw, setSelected] = useState<string | null>(null);
+  const [watchlist, setWatchlistState] = useState<string[]>([]);
+  const [draft, setDraft] = useState<Draft | null>(null);
+
+  const walletIdRef = useRef<string | null>(null);
+  const aliveRef = useRef(true);
+  const loadGen = useRef(0);
+  const loading = useRef(false);
+  const universeRef = useRef<string[]>([]);
+  const watchlistReady = useRef(false);
+  const socketRef = useRef<LiveSocket | null>(null);
+
+  const applySnapshot = useCallback((snap: MarketSnapshot) => {
+    setMkt((m) => ({ open: snap.open, next_open: snap.next_open, delayed: snap.delayed ?? m.delayed }));
+    universeRef.current = snap.universe.map((q) => q.symbol);
+    if (!watchlistReady.current) {
+      watchlistReady.current = true;
+      setWatchlistState(loadWatchlist(universeRef.current));
+    }
+    setPrices((prev) => {
+      const next = { ...prev };
+      for (const q of snap.universe) {
+        if (q.ltp === null) continue;
+        const cur = next[q.symbol];
+        // A live tick newer than the polled quote wins.
+        if (cur && q.at && cur.at && Date.parse(cur.at) > Date.parse(q.at)) continue;
+        next[q.symbol] = { ltp: q.ltp, at: q.at, stale: q.stale };
+      }
+      return next;
+    });
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    const gen = ++loadGen.current;
+    loading.current = true;
+    try {
+      const r = await loadRows();
+      if (!aliveRef.current || gen !== loadGen.current) return;
+      walletIdRef.current = r.wallet?.id ?? null;
+      setWallet(r.wallet);
+      setOrders(r.orders);
+      setPositions(r.positions);
+      setHoldings(r.holdings);
+      setTrades(r.trades);
+      setFills({});
+    } catch (err) {
+      if (aliveRef.current) console.warn("Could not load the playground", err);
+    } finally {
+      if (gen === loadGen.current) loading.current = false;
+    }
+  }, []);
+
+  const onEvent = useCallback((e: LiveEvent) => {
+    if (!aliveRef.current) return;
+    const mine = (id: string) => id === walletIdRef.current;
+    switch (e.type) {
+      case "price":
+        setPrices((p) => ({ ...p, [e.symbol]: { ltp: e.ltp, at: e.at, stale: false } }));
+        return;
+      case "feed":
+        setMkt((m) => ({ ...m, delayed: e.delayed }));
+        return;
+      case "wallet":
+        if (mine(e.wallet.id)) {
+          setWallet((w) => (w ? { ...w, ...e.wallet } : w));
+        } else if (!loading.current) {
+          void loadAll(); // a new wallet (admin reset)
+        }
+        return;
+      case "order":
+        if (mine(e.order.wallet_id)) setOrders((l) => upsertOrder(l, e.order));
+        return;
+      case "fill":
+        if (mine(e.fill.wallet_id)) {
+          const entry: FillNote = e.note === undefined ? { fill: e.fill } : { fill: e.fill, note: e.note };
+          setFills((f) => {
+            const have = f[e.fill.order_id] ?? [];
+            if (have.some((x) => x.fill.id === e.fill.id)) return f;
+            return { ...f, [e.fill.order_id]: [...have, entry] };
+          });
+        }
+        return;
+      case "position":
+        if (mine(e.wallet_id)) setPositions((l) => applyBookEvent(l, e));
+        return;
+      case "holding":
+        if (mine(e.wallet_id)) setHoldings((l) => applyBookEvent(l, e));
+        return;
+      case "trade":
+        if (mine(e.trade.wallet_id)) {
+          setTrades((l) =>
+            l.some((t) => t.id === e.trade.id)
+              ? l
+              : [e.trade, ...l].sort((a, b) => Date.parse(b.closed_at) - Date.parse(a.closed_at)),
+          );
+        }
+        return;
+      default:
+        return;
+    }
+  }, [loadAll]);
+
+  // Rows: on mount and whenever the account's wallet changes.
+  useEffect(() => {
+    // Deferred a tick so the effect body itself sets no state.
+    void Promise.resolve().then(loadAll);
+  }, [loadAll, meWalletId]);
+
+  // Market snapshot and polling.
+  useEffect(() => {
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const snap = await fetchMarket();
+        if (!cancelled && aliveRef.current) applySnapshot(snap);
+      } catch {
+        // The connection banner reports outages; keep the last snapshot.
+      }
+    };
+    void poll();
+    const id = setInterval(() => void poll(), POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [applySnapshot]);
+
+  // The live socket, created in an effect only.
+  useEffect(() => {
+    aliveRef.current = true;
+    const sock = new LiveSocket({ onEvent, onState: (s) => aliveRef.current && setLiveState(s) });
+    socketRef.current = sock;
+    sock.start();
+    return () => {
+      aliveRef.current = false;
+      sock.stop();
+      socketRef.current = null;
+    };
+  }, [onEvent]);
+
+  const selected = selectedRaw ?? watchlist[0] ?? null;
+
+  const watching = useMemo(
+    () =>
+      watchSet({
+        selected,
+        positions: positions.map((p) => p.symbol),
+        holdings: holdings.map((h) => h.symbol),
+        openOrders: orders.filter((o) => o.status === "OPEN").map((o) => o.symbol),
+        watchlist,
+      }),
+    [selected, positions, holdings, orders, watchlist],
+  );
+  const watchKey = watching.join(",");
+  useEffect(() => {
+    socketRef.current?.watch(watchKey ? watchKey.split(",") : []);
+  }, [watchKey]);
+
+  const setWatchlist = useCallback((list: string[]) => {
+    setWatchlistState(list);
+    saveWatchlist(list);
+  }, []);
+
+  const value = useMemo<Playground>(
+    () => ({
+      wallet,
+      orders,
+      positions,
+      holdings,
+      trades,
+      fills,
+      prices,
+      market: mkt,
+      liveState,
+      selected,
+      select: setSelected,
+      watchlist,
+      setWatchlist,
+      draft,
+      setDraft,
+    }),
+    [wallet, orders, positions, holdings, trades, fills, prices, mkt, liveState, selected, watchlist, setWatchlist, draft],
+  );
+
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}
