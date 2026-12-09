@@ -19,6 +19,9 @@ export default function WelcomePage() {
   const [again, setAgain] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Once Supabase has the password, never show the form again: a resubmit of the same
+  // password is refused ("should be different"), which would strand the learner here.
+  const [saved, setSaved] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
@@ -41,10 +44,25 @@ export default function WelcomePage() {
         setError(err.message);
         return;
       }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save the password.");
+      return;
+    } finally {
+      setBusy(false);
+    }
+    setSaved(true);
+    await goOn();
+  }
+
+  /** Off to the step this account owes (disclaimer, start or home). */
+  async function goOn() {
+    setBusy(true);
+    setError(null);
+    try {
       const account = await fetchMe();
       router.replace(nextStep(account, true) ?? "/");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not save the password.");
+      setError(e instanceof Error ? e.message : "Could not load your account.");
     } finally {
       setBusy(false);
     }
@@ -66,6 +84,19 @@ export default function WelcomePage() {
         <p>
           <Link href="/login">Go to sign in</Link>
         </p>
+      </main>
+    );
+  }
+
+  if (saved) {
+    return (
+      <main style={{ maxWidth: 420, margin: "0 auto", padding: "1rem" }}>
+        <h1>Welcome</h1>
+        <p role="status">Password saved.</p>
+        {error && <p role="alert">{error}</p>}
+        <button type="button" disabled={busy} onClick={() => void goOn()} style={{ padding: "0.6rem", fontSize: "1rem" }}>
+          Continue
+        </button>
       </main>
     );
   }
