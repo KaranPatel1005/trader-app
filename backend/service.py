@@ -11,6 +11,8 @@ the trading days, the market hours and the intraday times.
 import asyncio
 import dataclasses
 import datetime as dt
+import gzip
+import json
 import logging
 import math
 import uuid
@@ -30,6 +32,7 @@ from backend.exchange import (
 from backend.exchange.exchange import SQUAREOFF_PREFIX
 from backend.market.provider import MarketDataProvider
 from backend.settings_store import DEFAULTS, AppSettings, load_settings
+from backend.storage import BUCKET
 from engine.calendar import SessionClock, load_holidays
 from engine.core import IST, OPEN, round_half_tick
 from engine.nsecore import inr
@@ -91,8 +94,9 @@ class ExchangeService:
                  request_limit: int | None = None,
                  login_status: Callable[[], dict] | None = None,
                  request_counter: Callable[[], int] | None = None,
-                 live_status: Callable[[], dict] | None = None):
+                 live_status: Callable[[], dict] | None = None, storage=None):
         self._db = db
+        self._storage = storage
         self._clock = clock
         self._provider = provider
         self._hub = hub
@@ -443,6 +447,27 @@ class ExchangeService:
         await self._publish(events)
         return row, created
 
+    async def preview(self, user_id: str, req: dict) -> dict:
+        """What `place` would answer right now for `req`, without changing anything: the refusal
+        reason or None, the charges of this leg and the cash it needs. Same checks and lock as
+        place; nothing is stored or published."""
+        symbol = req.get("symbol")
+        if not _valid_text_id(symbol):
+            raise Refused(422, "Unknown symbol")
+        async with self._lock:
+            self._guard()
+            if symbol not in self._settings.universe:
+                raise Refused(404, "Unknown symbol")
+            wallet = self._wallet_of(user_id)
+            if wallet is None:
+                raise Refused(409, "Choose a practice amount first")
+            order_req = OrderRequest(
+                user_id, wallet.id, "preview", symbol, req.get("side"), req.get("product"),
+                req.get("type"), req.get("qty"), req.get("limit_price"),
+                req.get("trigger_price"))
+            reason, charges, needs = self._ex.preview(order_req, self._clock.now())
+        return {"ok": reason is None, "reason": reason, "charges": charges, "needs": needs}
+
     @staticmethod
     def _change_refusal(user_id: str, note: str, stored: dict | None) -> Refused:
         if note == "Not your order":
@@ -650,6 +675,24 @@ class ExchangeService:
             del self._candle_cache[k]
         self._candle_cache[key] = (now, out)
         return out
+
+    async def saved_day(self, symbol: str, day: dt.date) -> list[dict]:
+        """The minute candles of a saved (symbol, day) from the stock-days bucket; today (IST)
+        with no saved file reads like `candles`; any other day is 404 "Day not saved"."""
+        async with self._db.connection() as conn:
+            path = await store.get_stock_day_path(conn, symbol, day)
+        if path is None:
+            if day == self._clock.now().date():
+                return await self.candles(symbol, day)
+            raise Refused(404, "Day not saved")
+        try:
+            raw = await self._storage.download(path.removeprefix(f"{BUCKET}/"))
+            bars = json.loads(gzip.decompress(raw))["bars"]
+            return [{"t": b["t"], "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"]}
+                    for b in bars]
+        except Exception as e:
+            log.warning("saved day failed: %s", type(e).__name__)
+            raise Refused(503, "Saved day is not available right now") from None
 
     def note_request(self) -> None:
         """Count one provider call for feed_status (FeedLoop calls this too)."""

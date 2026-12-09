@@ -162,11 +162,12 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         provider = GrowwProvider(session, limiter, clock)
         live = LiveFeed(session, limiter, clock, lambda: list(service.settings.universe))
         source = GrowwPrices(live, provider)
+        storage = StorageClient(supabase_url, secret_key)
         service = ExchangeService(db, clock, provider, hub, provider_name="groww",
                                   request_limit=GROWW_PER_MINUTE, login_status=session.status,
-                                  live_status=live.status, request_counter=limiter.used_last_minute)
+                                  live_status=live.status, request_counter=limiter.used_last_minute,
+                                  storage=storage)
         feed = FeedLoop(service, provider, clock, settings.groww_tick_seconds, source=source)
-        storage = StorageClient(supabase_url, secret_key)
         saver = DaySaver(db, provider, storage, clock, sessions, feed_enabled)
     else:
         provider = FakeProvider(clock)

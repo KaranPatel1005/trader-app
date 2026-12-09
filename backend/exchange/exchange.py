@@ -236,15 +236,8 @@ class Exchange:
                     return "Limit must be on the far side of the trigger", 0.0, None, None
         wallet = st.wallets[wallet_id]
         if side == Side.BUY:
-            buffer = 1 + cfg.market_buffer_pct / 100
-            if type in (OrderType.LIMIT, OrderType.SL):
-                price = limit_price
-            elif type == OrderType.SLM:
-                price = trigger_price * buffer
-            else:
-                price = ltp * buffer
-            rates = cfg.intraday if product == Product.MIS else cfg.delivery
-            charges = leg_charges(Side.BUY, qty, price, rates)["total"]
+            price, charges = self._leg_cost(side, product, type, qty, limit_price,
+                                            trigger_price, ltp)
             blocked = round(qty * price + charges, 2)
             if not (math.isfinite(charges) and math.isfinite(blocked)):
                 return "Not enough free cash", 0.0, None, None
@@ -264,6 +257,51 @@ class Exchange:
         if qty > held_qty - pending:
             return "Not enough shares to sell", 0.0, None, None
         return None, 0.0, limit_price, trigger_price
+
+    def _leg_cost(self, side: Side, product: Product, type: OrderType, qty: int,
+                  limit_price: float | None, trigger_price: float | None,
+                  ltp: float) -> tuple[float, float]:
+        """(price, charges of this leg at that price). A BUY blocks cash at the limit, or at
+        the trigger / LTP plus the market buffer; a SELL uses the same price with no buffer."""
+        cfg = self._config
+        buffer = 1 + cfg.market_buffer_pct / 100 if side == Side.BUY else 1
+        if type in (OrderType.LIMIT, OrderType.SL):
+            price = limit_price
+        elif type == OrderType.SLM:
+            price = trigger_price * buffer
+        else:
+            price = ltp * buffer
+        rates = cfg.intraday if product == Product.MIS else cfg.delivery
+        return price, leg_charges(side, qty, price, rates)["total"]
+
+    def preview(self, req: OrderRequest, now: datetime) -> tuple[str | None, float, float]:
+        """(reason `place` would give right now or None, charges, cash needed) for `req`.
+        Reads the state only: nothing is stored or changed. Charges and needs are 0.0 when the
+        price is not known (a refusal before the price check); "Not enough free cash" and "Not
+        enough shares to sell" still report them. Needs is the cash a BUY would block, 0.0 for
+        a SELL. Raises ValueError for a naive `now` or an unknown wallet."""
+        now = self._require_aware(now)
+        if not _hashable(req.wallet_id) or req.wallet_id not in self._state.wallets:
+            raise ValueError(f"Unknown wallet {req.wallet_id}")
+        if self._day_closed(now) or self._before_mark(now):
+            return "Market closed", 0.0, 0.0
+        reason = self._validate(
+            wallet_id=req.wallet_id, symbol=req.symbol, side=req.side, product=req.product,
+            type=req.type, qty=req.qty, limit_price=req.limit_price,
+            trigger_price=req.trigger_price, now=now)[0]
+        if reason not in (None, "Not enough free cash", "Not enough shares to sell"):
+            return reason, 0.0, 0.0
+        tick = self._config.tick
+        limit, trigger = (None if p is None else round(round(p / tick) * tick, 2)
+                          for p in (req.limit_price, req.trigger_price))
+        side, product, type = (_member(Side, req.side), _member(Product, req.product),
+                               _member(OrderType, req.type))
+        price, charges = self._leg_cost(side, product, type, req.qty, limit, trigger,
+                                        self._state.last_ticks[req.symbol].ltp)
+        needs = round(req.qty * price + charges, 2) if side == Side.BUY else 0.0
+        if not (math.isfinite(charges) and math.isfinite(needs)):
+            return reason, 0.0, 0.0
+        return reason, charges, needs
 
     def _mis_cutoff_reason(self, side: Side, product: Product, now: datetime) -> str | None:
         """The MIS time rule, for place and modify alike (spec: no new MIS entries after

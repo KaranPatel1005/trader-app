@@ -93,3 +93,12 @@ class StorageClient:
         response = await self._send("upload", request)
         if not response.is_success:
             raise self._fail("upload", response)
+
+    async def download(self, path: str) -> bytes:
+        """The bytes of the object at `path` inside the bucket; any non-200 is a StorageError."""
+        url = f"{self._base}/storage/v1/object/{BUCKET}/{_object_path(path)}"
+        request = self._client.build_request("GET", url, timeout=TIMEOUT_S)
+        response = await self._send("download", request)
+        if response.status_code != 200:
+            raise self._fail("download", response)
+        return response.content

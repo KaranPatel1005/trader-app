@@ -91,3 +91,27 @@ async def test_upload_refuses_unsafe_paths(path):
     with pytest.raises(ValueError):
         await make(lambda req: calls.append(req) or httpx2.Response(200)).upload(path, b"x")
     assert calls == []
+
+
+async def test_download_reads_object_with_secret_key_in_apikey_header():
+    seen = []
+
+    def ok(req):
+        seen.append(req)
+        return httpx2.Response(200, content=b"GZ")
+
+    assert await make(ok).download("2026/12/08/TCS.json.gz") == b"GZ"
+    req = seen[0]
+    assert req.method == "GET"
+    assert str(req.url) == f"{BASE}/storage/v1/object/stock-days/2026/12/08/TCS.json.gz"
+    assert req.headers["apikey"] == KEY and "authorization" not in req.headers
+    assert req.extensions["timeout"]["read"] == 10.0
+
+
+async def test_download_failure_is_storage_error_without_leaking(caplog):
+    with pytest.raises(StorageError) as info:
+        await make(lambda req: httpx2.Response(404, json={"message": "SECRETBODY"})).download("a/b")
+    assert info.value.status == 502 and "SECRETBODY" not in caplog.text
+    assert KEY not in caplog.text
+    with pytest.raises(ValueError):
+        await make(lambda req: httpx2.Response(200)).download("../x")

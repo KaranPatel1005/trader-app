@@ -429,3 +429,10 @@ async def insert_stock_day(conn: AsyncConnection, symbol: str, day: dt.date, sto
         "insert into stock_days (symbol, day, storage_path, bars, saved_at)"
         " values (%s, %s, %s, %s, %s) on conflict (symbol, day) do nothing",
         [symbol, day, storage_path, bars, at])
+
+
+async def get_stock_day_path(conn: AsyncConnection, symbol: str, day: dt.date) -> str | None:
+    """The stored `storage_path` of a saved (symbol, day), or None."""
+    row = await _one(conn, "select storage_path from stock_days where symbol = %s and day = %s",
+                     [symbol, day])
+    return None if row is None else row["storage_path"]

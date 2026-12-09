@@ -1,8 +1,9 @@
 """Orders and the market snapshot."""
+import datetime as dt
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.auth.deps import User, current_user
@@ -32,6 +33,18 @@ class OrderIn(BaseModel):
         return v
 
 
+class PreviewIn(BaseModel):
+    """OrderIn without the client order id: the same strict fields."""
+    model_config = ConfigDict(strict=True)
+    symbol: Annotated[str, Field(pattern=r"^[A-Z0-9&_-]{1,32}$")]
+    side: str
+    product: str
+    type: str
+    qty: int
+    limit_price: float | None = None
+    trigger_price: float | None = None
+
+
 class ModifyIn(BaseModel):
     model_config = ConfigDict(strict=True)
     qty: int | None = None
@@ -45,6 +58,11 @@ async def place(body: OrderIn, request: Request, response: Response,
     row, created = await request.app.state.service.place(user.id, body.model_dump())
     response.status_code = 201 if created else 200
     return row
+
+
+@router.post("/orders/preview")
+async def preview(body: PreviewIn, request: Request, user: User = Depends(current_user)) -> dict:
+    return await request.app.state.service.preview(user.id, body.model_dump())
 
 
 @router.patch("/orders/{order_id}")
@@ -70,3 +88,10 @@ async def market(request: Request, user: User = Depends(current_user)) -> dict:
 async def candles(symbol: str, request: Request, user: User = Depends(current_user)) -> list:
     service = request.app.state.service
     return await service.candles(symbol, service.clock.now().date())
+
+
+@router.get("/days/{symbol}/{day}")
+async def saved_day(request: Request, user: User = Depends(current_user),
+                    symbol: str = Path(pattern=r"^[A-Z0-9&_-]{1,32}$"),
+                    day: dt.date = Path()) -> list:
+    return await request.app.state.service.saved_day(symbol, day)
