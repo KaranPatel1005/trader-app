@@ -20,13 +20,15 @@ function Trades() {
     void reload();
   }, [reload]);
 
+  // Every trade of this user, earlier wallets included: a reset keeps the history.
+  const userId = me?.profile.id;
   useEffect(() => {
-    if (!walletId) return;
+    if (!userId) return;
     let off = false;
     supabase
       .from("trades")
       .select("*")
-      .eq("wallet_id", walletId)
+      .eq("user_id", userId)
       .order("closed_at", { ascending: false })
       .then(({ data, error: err }) => {
         if (off) return;
@@ -36,9 +38,11 @@ function Trades() {
     return () => {
       off = true;
     };
-  }, [walletId]);
+  }, [userId]);
 
-  const net = trades?.reduce((s, t) => s + t.net, 0) ?? 0;
+  // Totals are for the active wallet only.
+  const current = trades?.filter((t) => t.wallet_id === walletId) ?? [];
+  const net = current.reduce((s, t) => s + t.net, 0);
   const cell = { padding: "0.25rem 0.5rem", textAlign: "right" as const };
   return (
     <main>
@@ -50,7 +54,7 @@ function Trades() {
         <>
           <p>
             Total net <strong style={{ color: net >= 0 ? "#16a34a" : "#dc2626" }}>{inr(net)}</strong>
-            {" · "}Total charges <strong>{inr(totalCharges(trades))}</strong>
+            {" · "}Total charges <strong>{inr(totalCharges(current))}</strong>
           </p>
           <div style={{ overflowX: "auto" }}>
             <table style={{ borderCollapse: "collapse", width: "100%" }}>
@@ -70,6 +74,12 @@ function Trades() {
                   <tr key={t.id}>
                     <td style={{ ...cell, textAlign: "left" }}>
                       <Link href={`/trades/${t.id}`}>{t.symbol}</Link>
+                      {t.wallet_id !== walletId && (
+                        <>
+                          {" "}
+                          <small>Earlier wallet</small>
+                        </>
+                      )}
                     </td>
                     <td style={cell}>{t.product}</td>
                     <td style={cell}>{t.qty}</td>
