@@ -188,6 +188,15 @@ async def save_setting(conn: AsyncConnection, key: str, value, actor: str | None
         [key, Jsonb(value), actor, at])
 
 
+async def corporate_action_on(conn: AsyncConnection, symbol: str, ex_date: dt.date) -> str | None:
+    """The kind of an action already recorded for `symbol` on `ex_date`, or None."""
+    cur = await conn.execute(
+        "select kind from corporate_actions where symbol = %s and ex_date = %s"
+        " order by id limit 1", [symbol, ex_date])
+    row = await cur.fetchone()
+    return row[0] if row else None
+
+
 async def record_corporate_action(conn: AsyncConnection, symbol: str, kind: str, num: int,
                                   den: int, ex_date: dt.date, actor: str | None,
                                   at: dt.datetime) -> dict:

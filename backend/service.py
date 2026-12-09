@@ -578,6 +578,11 @@ class ExchangeService:
             next_open = self._session.next_open(now)
             if next_open is None or ex_date != next_open.date():  # the next session's date
                 raise Refused(409, "Apply this on the evening before the ex-date")
+            # A resend after a dropped connection must not apply it twice for every user.
+            async with self._db.connection() as conn:
+                already = await store.corporate_action_on(conn, symbol, ex_date)
+            if already is not None:
+                raise Refused(409, f"{symbol} already has a {already} recorded for {ex_date}")
             if self._split_leaves_price_below_tick(symbol, num, den):
                 raise Refused(422, "This ratio would push the price below one tick")
             changes = self._engine(lambda: self._ex.apply_split(symbol, num, den, now),

@@ -239,6 +239,27 @@ async def test_corporate_action_applies_and_audits(api, svc, conn, clock, boss, 
                        "ex_date": "2026-12-14", "holdings_changed": 1}
 
 
+async def test_corporate_action_twice_for_the_same_date_is_refused(api, svc, conn, clock, boss,
+                                                                  learner):
+    """A resend after an offline error (or a second Confirm) must not double every holding."""
+    await svc.place(learner, {**limit_buy("c1", "TCS", 4, 3900.0), "product": "CNC"})
+    clock.advance(1)
+    await svc.on_tick("TCS", 3899.0, clock.now())
+    clock.set(ist("2026-12-11 16:00"))  # a Friday; the ex-date is Monday
+    await svc.on_time()
+    assert (await api.post("/admin/corporate-actions", json=split_body(),
+                           headers=boss)).status_code == 201
+    for body in (split_body(), split_body(kind="bonus", ratio_num=3, ratio_den=2)):
+        r = await api.post("/admin/corporate-actions", json=body, headers=boss)
+        assert r.status_code == 409
+        assert r.json() == {"detail": "TCS already has a split recorded for 2026-12-14"}
+    assert await one(conn, "select qty from holdings where user_id=%s and symbol='TCS'",
+                     learner) == 8
+    assert svc.exchange.state.last_ticks["TCS"].ltp == 1949.5
+    assert await one(conn, "select count(*) from corporate_actions") == 1
+    assert len(await audits(conn, "corporate_action")) == 1
+
+
 async def test_corporate_ratio_out_of_range_422(api, conn, clock, boss):
     clock.set(ist("2026-12-11 16:00"))
     ratio = "Ratio must be two different whole numbers from 1 to 1000"
