@@ -11,7 +11,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { me as fetchMe } from "./api";
+import AppShell from "@/components/AppShell";
+import { ApiError, connection, me as fetchMe, OFFLINE_COPY } from "./api";
 import { supabase } from "./supabase";
 import type { Me } from "./types";
 
@@ -30,6 +31,8 @@ type Ctx = {
   loading: boolean;
   me: Me | null;
   meError: string | null;
+  /** The last /me failed offline: `me` is the last good copy, possibly a few minutes old. */
+  stale: boolean;
   reload: () => Promise<void>;
 };
 
@@ -38,14 +41,39 @@ const SessionContext = createContext<Ctx>({
   loading: true,
   me: null,
   meError: null,
+  stale: false,
   reload: async () => {},
 });
+
+const ME_KEY = "tp.me.";
+const RETRY_MS = 30_000;
+
+/** The last good /me for this user, kept for the tab's life so an offline backend (the Mac
+ * sleeps outside market hours) does not lock the learner out of history and sign-out. */
+function cachedMe(userId: string | null): Me | null {
+  if (!userId) return null;
+  try {
+    const raw = sessionStorage.getItem(ME_KEY + userId);
+    return raw ? (JSON.parse(raw) as Me) : null;
+  } catch {
+    return null;
+  }
+}
+
+function cacheMe(me: Me): void {
+  try {
+    sessionStorage.setItem(ME_KEY + me.profile.id, JSON.stringify(me));
+  } catch {
+    // Storage full or blocked: the cache is only a fallback.
+  }
+}
 
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
   const [me, setMe] = useState<Me | null>(null);
   const [meError, setMeError] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -73,20 +101,31 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const token = session?.access_token ?? null;
+  const userId = session?.user?.id ?? null;
 
   const reload = useCallback(async () => {
     if (!token) {
       setMe(null);
       setMeError(null);
+      setStale(false);
       return;
     }
     try {
-      setMe(await fetchMe());
+      const fresh = await fetchMe();
+      cacheMe(fresh);
+      setMe(fresh);
       setMeError(null);
+      setStale(false);
     } catch (e) {
       setMeError(e instanceof Error ? e.message : "Could not load your account.");
+      if (e instanceof ApiError && e.status === 0) {
+        // Offline: keep the copy in memory, else the tab's last good copy for this user.
+        const cached = cachedMe(userId);
+        setMe((cur) => (cur && cur.profile.id === userId ? cur : cached));
+        setStale(true);
+      }
     }
-  }, [token]);
+  }, [token, userId]);
 
   useEffect(() => {
     // Loading the account when the session appears or changes.
@@ -94,9 +133,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     void reload();
   }, [reload]);
 
+  // While /me is failing, try again when the exchange answers anything, and every 30 s.
+  const failing = token !== null && meError !== null;
+  useEffect(() => {
+    if (!failing) return;
+    const off = connection.subscribe((offline) => {
+      if (!offline) void reload();
+    });
+    const id = setInterval(() => void reload(), RETRY_MS);
+    return () => {
+      off();
+      clearInterval(id);
+    };
+  }, [failing, reload]);
+
   const value = useMemo(
-    () => ({ session, loading, me: token ? me : null, meError, reload }),
-    [session, loading, me, meError, reload, token],
+    () => ({ session, loading, me: token ? me : null, meError, stale: token ? stale : false, reload }),
+    [session, loading, me, meError, stale, reload, token],
   );
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }
@@ -126,7 +179,7 @@ export function RequireStep({
   admin?: boolean;
 }) {
   const router = useRouter();
-  const { session, loading, me, meError, reload } = useContext(SessionContext);
+  const { session, loading, me, meError, stale, reload } = useContext(SessionContext);
 
   const ready = !loading && (!session || me !== null);
   const target = ready ? nextStep(me, !!session) : null;
@@ -147,13 +200,16 @@ export function RequireStep({
 
   if (!ready || redirect) {
     if (session && meError && me === null) {
+      // No copy of the account to show: keep the nav (Trades, Profile and Sign out) reachable.
       return (
-        <main style={{ padding: "1rem" }}>
-          <p role="alert">{meError}</p>
-          <button type="button" onClick={() => void reload()}>
-            Try again
-          </button>
-        </main>
+        <AppShell>
+          <main>
+            <p role="alert">{meError}</p>
+            <button type="button" onClick={() => void reload()}>
+              Try again
+            </button>
+          </main>
+        </AppShell>
       );
     }
     return (
@@ -162,5 +218,14 @@ export function RequireStep({
       </main>
     );
   }
-  return <>{children}</>;
+  return (
+    <>
+      {stale && (
+        <p role="status" style={{ margin: 0, padding: "0.5rem 1rem", background: "#fff4d6" }}>
+          {OFFLINE_COPY}
+        </p>
+      )}
+      {children}
+    </>
+  );
 }
