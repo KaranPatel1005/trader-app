@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import AmountPicker from "@/components/AmountPicker";
 import AppShell from "@/components/AppShell";
 import { ApiError, resetWallet } from "@/lib/api";
@@ -13,6 +13,10 @@ function Wallet() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+  // /me is read at sign-in; re-read it so cash, blocked cash and the reset count are current.
+  useEffect(() => {
+    void reload();
+  }, [reload]);
   if (!me?.wallet) return null;
   const w = me.wallet;
 

@@ -9,8 +9,13 @@ import { RequireStep, useMe } from "@/lib/session";
 import type { MarketSnapshot } from "@/lib/types";
 
 function Home() {
-  const { me } = useMe();
+  const { me, reload } = useMe();
   const [market, setMarket] = useState<MarketSnapshot | null>(null);
+
+  // /me is read at sign-in; re-read it so the free cash reflects trades since then.
+  useEffect(() => {
+    void reload();
+  }, [reload]);
 
   useEffect(() => {
     let alive = true;

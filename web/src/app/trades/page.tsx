@@ -10,10 +10,15 @@ import { supabase } from "@/lib/supabase";
 import { fromRow, type Trade } from "@/lib/types";
 
 function Trades() {
-  const { me } = useMe();
+  const { me, reload } = useMe();
   const walletId = me?.wallet?.id;
   const [trades, setTrades] = useState<Trade[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // /me is read at sign-in; re-read it so an admin reset since then shows the new wallet.
+  useEffect(() => {
+    void reload();
+  }, [reload]);
 
   useEffect(() => {
     if (!walletId) return;

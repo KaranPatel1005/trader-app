@@ -47,6 +47,11 @@ beforeEach(() => {
 });
 
 describe("wallet reset", () => {
+  it("reloads /me on mount so cash and the reset count are current", async () => {
+    render(<WalletPage />);
+    await waitFor(() => expect(h.reload).toHaveBeenCalledTimes(1));
+  });
+
   it("shows the wallet figures and reset count", () => {
     render(<WalletPage />);
     expect(screen.getByText("₹95,000.00")).toBeInTheDocument();
@@ -68,7 +73,7 @@ describe("wallet reset", () => {
     await userEvent.click(screen.getByRole("button", { name: "₹5,00,000" }));
     await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(await screen.findByText("Close your open orders and positions first")).toBeInTheDocument();
-    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.reload).toHaveBeenCalledTimes(1); // the mount reload only
   });
 
   it("a successful reset calls resetWallet(500000) then me.reload", async () => {
@@ -76,7 +81,7 @@ describe("wallet reset", () => {
     render(<WalletPage />);
     await userEvent.click(screen.getByRole("button", { name: "₹5,00,000" }));
     await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
-    await waitFor(() => expect(h.reload).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(h.reload).toHaveBeenCalledTimes(2)); // mount, then after the reset
     expect(h.resetWallet).toHaveBeenCalledWith(500000);
   });
 
@@ -90,6 +95,11 @@ describe("wallet reset", () => {
 });
 
 describe("home", () => {
+  it("reloads /me on mount so the free cash is current", async () => {
+    render(<Home />);
+    await waitFor(() => expect(h.reload).toHaveBeenCalledTimes(1));
+  });
+
   it("greets, summarises the wallet and links to the playground", async () => {
     render(<Home />);
     expect(screen.getByText(/Asha/)).toBeInTheDocument();

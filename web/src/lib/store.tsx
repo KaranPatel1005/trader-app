@@ -110,8 +110,13 @@ async function loadRows(): Promise<Rows> {
 }
 
 export function PlaygroundProvider({ children }: { children: ReactNode }) {
-  const { me } = useMe();
+  const { me, reload: reloadMe } = useMe();
   const meWalletId = me?.wallet?.id ?? null;
+  // A ref, so a token refresh (a new reload) does not restart the socket.
+  const reloadMeRef = useRef(reloadMe);
+  useEffect(() => {
+    reloadMeRef.current = reloadMe;
+  }, [reloadMe]);
 
   const [wallet, setWallet] = useState<Wallet | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
@@ -245,6 +250,8 @@ export function PlaygroundProvider({ children }: { children: ReactNode }) {
         queue.current.push(e);
         return;
       }
+      // Home, Wallet and Trades show /me's copy of the wallet: keep it current.
+      if (e.type === "wallet") void reloadMeRef.current();
       if (e.type === "wallet" && e.wallet.id !== walletIdRef.current) {
         void loadAll(); // a new wallet (admin reset)
         return;

@@ -41,7 +41,8 @@ vi.mock("@/lib/api", async (orig) => ({
   ...(await orig<typeof import("./api")>()),
   market: () => marketMock(),
 }));
-vi.mock("@/lib/session", () => ({ useMe: () => ({ me: null, reload: async () => {} }) }));
+const reloadMe = vi.fn(async () => {});
+vi.mock("@/lib/session", () => ({ useMe: () => ({ me: null, reload: reloadMe }) }));
 
 import { PlaygroundProvider, usePlayground } from "./store";
 
@@ -83,6 +84,7 @@ beforeEach(() => {
   FakeSocket.reset();
   ctl.gate = null;
   ctl.walletReads = 0;
+  reloadMe.mockClear();
   vi.stubGlobal("WebSocket", FakeSocket);
   for (const k of Object.keys(tables)) delete tables[k];
   tables.wallets = [wallet];
@@ -138,6 +140,7 @@ describe("PlaygroundProvider", () => {
     });
     expect(ctx.wallet?.free_cash).toBe(89500);
     expect(ctx.wallet?.blocked_cash).toBe(500);
+    expect(reloadMe).toHaveBeenCalled(); // Home, Wallet and Trades read /me
   });
 
   it("ignores events for another wallet_id", async () => {
